@@ -223,6 +223,15 @@ private:
         float*                 d_ple_ring = nullptr;
         std::array<int32_t, 3> token_hist{248044, 248044, 248044};
     };
+    
+    struct VerifyGraphSet {
+        std::vector<cudaGraphExec_t> pre;
+        std::vector<cudaGraphExec_t> qsa_post;
+        std::vector<cudaGraphExec_t> shexp;
+        cudaGraphExec_t              out_all = nullptr;
+    };
+
+    void destroy_cuda_graphs() noexcept;
 
     const TensorDescriptor* require_tensor(const TierLoader& loader, const std::string& name);
     std::array<uint64_t, 16> compute_ple_ngram_rows(int32_t token_id);
@@ -390,6 +399,9 @@ private:
     uint64_t hot_decay_counter_      = 0;
 
     std::array<StateSnapshot, kMaxDraftK> snapshots_{};
+
+    std::array<std::array<VerifyGraphSet, 2>, kMaxVerifyBatch> verify_graphs_{};
+    std::array<cudaGraphExec_t, kMaxDraftK>                    snap_restore_graphs_{};
 };
 
 } // namespace qwen4
