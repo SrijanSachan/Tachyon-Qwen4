@@ -1,0 +1,403 @@
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <ggml.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace qwen4 {
+
+constexpr uint32_t kMaxGpuTopK = 64;
+
+void gpu_matvec(
+    const void*  d_weight,
+    ggml_type    wtype,
+    const float* d_x,
+    float*       d_y,
+    uint32_t     in_dim,
+    uint32_t     out_dim,
+    float        scale,
+    bool         accumulate,
+    cudaStream_t stream
+);
+
+void gpu_matvec_batch(
+    const void*  d_weight,
+    ggml_type    wtype,
+    const float* d_x_batch,
+    float*       d_y_batch,
+    uint32_t     in_dim,
+    uint32_t     out_dim,
+    uint32_t     batch_n,
+    float        scale,
+    bool         accumulate,
+    cudaStream_t stream,
+    uint32_t     in_stride = 0
+);
+
+void gpu_matvec_q4_K_indexed(
+    const void*    d_exps_base,
+    size_t         expert_stride_bytes,
+    const int32_t* d_topk_idx,
+    const float*   d_topk_wt,
+    uint32_t       k_slot,
+    const float*   d_x,
+    float*         d_y,
+    uint32_t       in_dim,
+    uint32_t       out_dim,
+    bool           accumulate,
+    cudaStream_t   stream
+);
+
+void gpu_mtp_concat_eh(
+    const float* d_e_norm_2048,
+    const float* d_h_norm_8192,
+    float*       d_eh_4x4096,
+    uint32_t     hidden_dim,
+    bool         swap_eh,
+    cudaStream_t stream
+);
+
+void gpu_vec_add_inplace(
+    float*       d_dst,
+    const float* d_src,
+    uint32_t     count,
+    cudaStream_t stream
+);
+
+void gpu_embed_lookup(
+    const void*  d_embd_table,
+    ggml_type    etype,
+    int32_t      token_id,
+    uint32_t     hidden_dim,
+    float*       d_out,
+    cudaStream_t stream
+);
+
+void gpu_hc_init_streams(
+    const float* d_hidden,
+    float*       d_streams_4x,
+    uint32_t     hidden_dim,
+    cudaStream_t stream
+);
+
+void gpu_grouped_rmsnorm(
+    const float* d_x,
+    const float* d_weight,
+    float*       d_out,
+    uint32_t     stream_dim,
+    uint32_t     n_streams,
+    float        eps,
+    cudaStream_t stream
+);
+
+void gpu_silu_inplace(
+    float*       d_x,
+    uint32_t     dim,
+    cudaStream_t stream
+);
+
+void gpu_hc_gated_mix(
+    const float* d_xn_4x,
+    const float* d_hc_up_4x,
+    float*       d_branch_in,
+    uint32_t     hidden_dim,
+    float        mix_scale,
+    cudaStream_t stream
+);
+
+void gpu_hc_post_scatter(
+    float*       d_streams_4x,
+    const float* d_branch_out,
+    const float* d_inject_raw_4,
+    uint32_t     hidden_dim,
+    float        inject_scale,
+    cudaStream_t stream
+);
+
+void gpu_ple_gate(
+    const float* d_q_norm_4x,
+    const float* d_k_norm_4x,
+    const float* d_v_hidden,
+    float*       d_gated_4x,
+    uint32_t     hidden_dim,
+    bool         sqrt_signed_gate,
+    cudaStream_t stream
+);
+
+void gpu_ple_dilated_conv_add(
+    const float* d_gated_4x,
+    const float* d_gated_norm_4x,
+    const half*  d_conv_w_f16,
+    float*       d_conv_ring_10x,
+    float*       d_streams_4x_inout,
+    uint32_t     hc_dim,
+    uint32_t     pos,
+    bool         disable_conv,
+    bool         rev_conv,
+    cudaStream_t stream
+);
+
+void gpu_swiglu_inplace(
+    float*       d_gate_inout,
+    const float* d_up,
+    uint32_t     dim,
+    cudaStream_t stream
+);
+
+void gpu_scale_by_sigmoid_scalar(
+    float*       d_vec,
+    const float* d_gate_scalar,
+    uint32_t     dim,
+    cudaStream_t stream
+);
+
+void gpu_router_topk_softmax(
+    const float* d_logits,
+    uint32_t     num_experts,
+    uint32_t     top_k,
+    int32_t*     d_out_indices,
+    float*       d_out_weights,
+    bool         norm_topk_prob,
+    cudaStream_t stream
+);
+
+void gpu_deltanet_step(
+    const float* d_qkv_gate_12288,
+    const float* d_beta_alpha_64,
+    const float* d_conv_weight,
+    const float* d_ssm_a_32,
+    const float* d_ssm_dt_bias_32,
+    const float* d_ssm_norm_128,
+    float*       d_conv_state,
+    float*       d_ssm_state,
+    float*       d_qkv_conv_tmp,
+    float*       d_out_4096,
+    float        eps,
+    bool         tiled_qk,
+    bool         use_sigmoid_gate,
+    bool         swap_ba,
+    bool         rev_conv,
+    cudaStream_t stream
+);
+
+void gpu_qsa_decode_step(
+    const float* d_q_and_gate_8192,
+    const float* d_k_512,
+    const float* d_v_512,
+    const float* d_q_norm_256,
+    const float* d_k_norm_256,
+    half*        d_k_cache,
+    half*        d_v_cache,
+    float*       d_q_tmp_4096,
+    float*       d_out_4096,
+    uint32_t     pos,
+    uint32_t     max_seq,
+    uint32_t     rope_dim,
+    float        rope_freq_base,
+    float        eps,
+    bool         rope_interleaved,
+    bool         kv_mod,
+    cudaStream_t stream
+);
+
+void gpu_argmax(
+    const float* d_logits,
+    uint32_t     vocab_size,
+    int32_t*     d_out_token_id,
+    cudaStream_t stream
+);
+
+void gpu_topk_logits(
+    const float* d_logits,
+    uint32_t     vocab_size,
+    uint32_t     k,
+    float*       d_stage_vals,
+    int32_t*     d_stage_ids,
+    float*       d_out_vals,
+    int32_t*     d_out_ids,
+    cudaStream_t stream
+);
+
+void gpu_init_iq3s_grid();
+
+void gpu_gather_rows(
+    const float* d_src,
+    float*       d_dst,
+    uint32_t     dim,
+    uint32_t     m,
+    uint32_t     t0,
+    uint32_t     t1,
+    uint32_t     t2,
+    uint32_t     t3,
+    cudaStream_t stream
+);
+
+void gpu_scatter_weighted_add(
+    const float* d_src,
+    float*       d_dst,
+    uint32_t     dim,
+    uint32_t     m,
+    uint32_t     t0,
+    uint32_t     t1,
+    uint32_t     t2,
+    uint32_t     t3,
+    float        w0,
+    float        w1,
+    float        w2,
+    float        w3,
+    cudaStream_t stream
+);
+
+void gpu_grouped_rmsnorm_batch(
+    const float* d_x,
+    const float* d_weight,
+    float*       d_out,
+    uint32_t     stream_dim,
+    uint32_t     n_streams,
+    uint32_t     batch_n,
+    float        eps,
+    cudaStream_t stream
+);
+
+void gpu_silu_inplace_strided_batch(
+    float*       d_x,
+    uint32_t     dim,
+    uint32_t     stride,
+    uint32_t     batch_n,
+    cudaStream_t stream
+);
+
+void gpu_hc_gated_mix_batch(
+    const float* d_xn_4x,
+    const float* d_hc_up_4x,
+    float*       d_branch_in,
+    uint32_t     hidden_dim,
+    uint32_t     batch_n,
+    float        mix_scale,
+    cudaStream_t stream
+);
+
+void gpu_hc_post_scatter_batch(
+    float*       d_streams_4x,
+    const float* d_branch_out,
+    const float* d_hc_down_strided,
+    uint32_t     hidden_dim,
+    uint32_t     inj_stride,
+    uint32_t     inj_offset,
+    uint32_t     batch_n,
+    float        inject_scale,
+    cudaStream_t stream
+);
+
+void gpu_hc_post_scatter_moe_batch(
+    float*       d_streams_4x,
+    const float* d_cpu_out,
+    const float* d_gpu_moe_out,
+    const float* d_hc_down_strided,
+    uint32_t     hidden_dim,
+    uint32_t     inj_stride,
+    uint32_t     inj_offset,
+    uint32_t     batch_n,
+    float        inject_scale,
+    cudaStream_t stream
+);
+
+void gpu_scale_by_sigmoid_scalar_batch(
+    float*       d_vec,
+    const float* d_gate_scalars,
+    uint32_t     dim,
+    uint32_t     batch_n,
+    cudaStream_t stream
+);
+
+void gpu_stage_moe_batch(
+    const float*   d_hidden_in,
+    const int32_t* d_topk_idx,
+    const float*   d_topk_wt,
+    float*         d_mapped_hidden,
+    int32_t*       d_mapped_idx,
+    float*         d_mapped_wt,
+    uint32_t       total_hidden,
+    uint32_t       total_topk,
+    cudaStream_t   stream
+);
+
+// System 0: Zero-extra-VRAM RTX 4050 read bandwidth probe (returns GB/s).
+double gpu_probe_read_bandwidth_gbs(
+    const void*  d_buf,
+    size_t       n_bytes,
+    cudaStream_t stream
+);
+
+// System 1A: Fused 8-expert blk.40 MTP MoE (replaces 32 sequential launches with 2)
+void gpu_mtp_moe_q4_K_fused(
+    const void*    d_gate_exps,
+    const void*    d_up_exps,
+    const void*    d_down_exps,
+    size_t         gate_stride_bytes,
+    size_t         up_stride_bytes,
+    size_t         down_stride_bytes,
+    const int32_t* d_topk_idx,
+    const float*   d_topk_wt,
+    const float*   d_x,
+    float*         d_swiglu_scratch, // [top_k * ffn_dim] (reuses d_attn_tmp_4096_)
+    float*         d_y_accum,
+    uint32_t       hidden_dim,
+    uint32_t       ffn_dim,
+    uint32_t       top_k,
+    cudaStream_t   stream
+);
+
+void gpu_router_topk_softmax_batch(
+    const float* d_logits_batch,
+    uint32_t     num_experts,
+    uint32_t     top_k,
+    uint32_t     batch_n,
+    int32_t*     d_out_indices_batch,
+    float*       d_out_weights_batch,
+    bool         norm_topk_prob,
+    cudaStream_t stream
+);
+
+void gpu_argmax_batch(
+    const float* d_logits_batch,
+    uint32_t     vocab_size,
+    uint32_t     batch_n,
+    int32_t*     d_out_tokens,
+    cudaStream_t stream
+);
+
+// System 1B: Conv1d-only helper + fused register-resident multi-token DeltaNet recurrence
+void gpu_deltanet_conv_only(
+    const float* d_qkv_gate_12288,
+    const float* d_conv_weight,
+    float*       d_conv_state,
+    float*       d_qkv_conv_out_8192,
+    bool         rev_conv,
+    cudaStream_t stream
+);
+
+void gpu_deltanet_recurrence_batch(
+    const float* d_qkv_conv_batch,
+    const float* d_qkv_gate_batch,
+    const float* d_beta_alpha_batch,
+    const float* d_ssm_a_32,
+    const float* d_ssm_dt_bias_32,
+    const float* d_ssm_norm_128,
+    float*       d_ssm_state,
+    float*       d_out_batch,
+    float*       d_snap0_ssm,
+    float*       d_snap1_ssm,
+    float*       d_snap2_ssm,
+    uint32_t     batch_n,
+    float        eps,
+    bool         tiled_qk,
+    bool         use_sigmoid_gate,
+    bool         swap_ba,
+    cudaStream_t stream
+);
+
+} // namespace qwen4

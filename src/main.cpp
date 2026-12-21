@@ -1,0 +1,413 @@
+#include <windows.h>
+
+#include "cpu_pool.hpp"
+#include "gpu_ops.hpp"
+#include "moe_dispatcher.hpp"
+#include "qwen4_model.hpp"
+#include "tier_loader.hpp"
+#include "tokenizer.hpp"
+
+#include <cuda_runtime.h>
+#include <ggml-cpu.h>
+#include <ggml.h>
+#include <gguf.h>
+#include <immintrin.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+struct BenchRun {
+    std::vector<int32_t> tokens;
+    double               tok_s          = 0.0;
+    double               accept_rate    = 0.0;
+    double               avg_emitted    = 1.0;
+    double               avg_uniq_exps  = 0.0;
+    double               hot_hit_pct    = 0.0;
+    double               avg_draft_ms   = 0.0;
+    double               avg_verify_ms  = 0.0;
+    double               avg_stage_ms   = 0.0;
+    double               avg_cpu_moe_ms = 0.0;
+    double               avg_lm_sync_ms = 0.0;
+    double               avg_mtp_ref_ms = 0.0;
+};
+
+void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCorePool& pool) {
+    // 1. Measure raw RTX 4050 VRAM read bandwidth directly on Tier-1 output.weight (~417 MB, >> 24 MB L2)
+    double vram_gbs = 0.0;
+    if (const auto* out_w = loader.find_tensor("output.weight"); out_w && out_w->data) {
+        cudaStream_t st = nullptr;
+        cudaStreamCreate(&st);
+        vram_gbs = qwen4::gpu_probe_read_bandwidth_gbs(out_w->data, out_w->nbytes, st);
+        cudaStreamDestroy(st);
+    }
+
+    // 2. Measure raw 8-core DDR5 read bandwidth on 4 Tier-2 mmap tensors (~440 MB, >> 16 MB L3)
+    const char* t2_names[4] = {
+        "blk.0.ffn_gate_exps.weight",
+        "blk.1.ffn_gate_exps.weight",
+        "blk.2.ffn_gate_exps.weight",
+        "blk.3.ffn_gate_exps.weight"
+    };
+    std::vector<const qwen4::TensorDescriptor*> bufs;
+    size_t total_t2_bytes = 0;
+    for (const char* name : t2_names) {
+        if (const auto* td = loader.find_tensor(name); td && td->data && td->nbytes >= 64) {
+            bufs.push_back(td);
+            total_t2_bytes += (td->nbytes & ~size_t(63));
+        }
+    }
+
+    auto sweep_ddr5 = [&]() -> uint64_t {
+        std::atomic<uint64_t> sink{0};
+        for (const auto* td : bufs) {
+            const uint8_t* base = static_cast<const uint8_t*>(td->data);
+            const size_t   n64  = td->nbytes / 64;
+            pool.parallel_run([&](size_t tid, size_t nthreads) {
+                const size_t chunk = (n64 + nthreads - 1) / nthreads;
+                const size_t beg   = std::min(n64, tid * chunk);
+                const size_t end   = std::min(n64, beg + chunk);
+                __m256i a0 = _mm256_setzero_si256();
+                __m256i a1 = _mm256_setzero_si256();
+                for (size_t i = beg; i < end; ++i) {
+                    const uint8_t* p = base + i * 64;
+                    a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
+                    a1 = _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32)));
+                }
+                const __m256i x = _mm256_xor_si256(a0, a1);
+                alignas(32) uint64_t lanes[4];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), x);
+                sink.fetch_xor(lanes[0] ^ lanes[1] ^ lanes[2] ^ lanes[3], std::memory_order_relaxed);
+            });
+        }
+        return sink.load(std::memory_order_relaxed);
+    };
+
+    double ddr5_gbs = 0.0;
+    if (total_t2_bytes > 0) {
+        volatile uint64_t guard = sweep_ddr5(); // Warmup: fault mmap pages into Standby RAM
+        constexpr int kPasses = 5;
+        double best_s = 1e9;
+        for (int p = 0; p < kPasses; ++p) {
+            const auto t0 = std::chrono::steady_clock::now();
+            guard ^= sweep_ddr5();
+            const auto t1 = std::chrono::steady_clock::now();
+            best_s = std::min(best_s, std::chrono::duration<double>(t1 - t0).count());
+        }
+        (void)guard;
+        ddr5_gbs = (static_cast<double>(total_t2_bytes) / 1e9) / best_s;
+    }
+
+    // 3. Isolated single-layer ggml MoE timing gate (N=1 vs N=3) for System 2 A/B verification
+    double moe_l0_n1_us = 0.0, moe_l0_n3_us = 0.0;
+    double moe_l24_n1_us = 0.0, moe_l24_n3_us = 0.0;
+    {
+        qwen4::MoEDispatcher disp(pool, 2048, 512, 8);
+        std::vector<float> x(3 * 2048, 0.01f);
+        std::vector<float> y(3 * 2048, 0.0f);
+        int32_t idx3[24] = {
+             3, 17, 42, 73, 105, 144, 199, 251,
+             3, 17, 55, 73, 111, 144, 200, 251,
+             3, 29, 42, 73, 120, 144, 210, 251
+        };
+        float wt3[24];
+        for (int i = 0; i < 24; ++i) wt3[i] = 0.125f;
+
+        auto bench_layer = [&](uint32_t l, double& out_n1, double& out_n3) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            qwen4::LayerMoEWeights w{
+                loader.find_tensor(p + "ffn_gate_exps.weight"),
+                loader.find_tensor(p + "ffn_up_exps.weight"),
+                loader.find_tensor(p + "ffn_down_exps.weight")
+            };
+            if (!w.gate_exps || !w.up_exps || !w.down_exps) return;
+            disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 3, y.data()); // warmup
+            constexpr int kReps = 10;
+            const auto a0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < kReps; ++r) disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 1, y.data());
+            const auto a1 = std::chrono::steady_clock::now();
+            for (int r = 0; r < kReps; ++r) disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 3, y.data());
+            const auto a2 = std::chrono::steady_clock::now();
+            out_n1 = std::chrono::duration<double, std::micro>(a1 - a0).count() / kReps;
+            out_n3 = std::chrono::duration<double, std::micro>(a2 - a1).count() / kReps;
+        };
+        bench_layer(0,  moe_l0_n1_us,  moe_l0_n3_us);
+        bench_layer(24, moe_l24_n1_us, moe_l24_n3_us);
+    }
+
+    const double min_cpu_k2_ms = ddr5_gbs > 0.0 ? (1.046 / ddr5_gbs * 1000.0) : 0.0;
+    const double min_gpu_k2_ms = vram_gbs > 0.0 ? (2.390 / vram_gbs * 1000.0) : 0.0;
+    const double phys_tok_s    = (min_cpu_k2_ms + min_gpu_k2_ms) > 0.0
+                                     ? (2.69 * 1000.0 / (min_cpu_k2_ms + min_gpu_k2_ms))
+                                     : 0.0;
+
+    std::printf("\n=== System 0 Hardware Roofline Probe ===\n");
+    std::printf("  RTX 4050 VRAM Read BW (output.weight)  : %.1f GB/s  -> 2.39 GB backbone floor = %.1f ms\n",
+                vram_gbs, min_gpu_k2_ms);
+    std::printf("  Ryzen 7 DDR5 Read BW  (440 MB mmap)    : %.1f GB/s  -> 1.05 GB K=2 MoE floor  = %.1f ms\n",
+                ddr5_gbs, min_cpu_k2_ms);
+    std::printf("  K=2 Theoretical Bandwidth Ceiling      : %.1f tok/s (at 2.69 tok/rnd, 0 overhead)\n",
+                phys_tok_s);
+    std::printf("  Isolated MoE Gate (ggml) blk.0  iq3_s  : N=1 %.0f us | N=3 (15 uniq) %.0f us\n",
+                moe_l0_n1_us, moe_l0_n3_us);
+    std::printf("  Isolated MoE Gate (ggml) blk.24 iq4_xs : N=1 %.0f us | N=3 (15 uniq) %.0f us\n",
+                moe_l24_n1_us, moe_l24_n3_us);
+}
+
+BenchRun run_generation(
+    qwen4::Qwen4Model&          model,
+    const qwen4::GgufTokenizer& tokenizer,
+    const std::string&          prompt,
+    const qwen4::SamplerParams& sampler,
+    uint32_t                    draft_k,
+    uint32_t                    max_gen,
+    bool                        print_stream
+) {
+    BenchRun out{};
+    const auto prompt_ids = tokenizer.encode_chat_prompt(prompt);
+
+    uint32_t pos        = 0;
+    double   prefill_ms = 0.0;
+    int32_t  cur_tok    = 0;
+
+    if (draft_k > 0 && model.mtp_available()) {
+        cur_tok = model.prefill_with_mtp(prompt_ids, sampler, pos, &prefill_ms);
+    } else {
+        model.reset_state();
+        for (int32_t tid : prompt_ids) {
+            const auto st = model.forward_token(tid, pos++, sampler);
+            cur_tok = st.next_token_id;
+            prefill_ms += st.elapsed_ms;
+        }
+    }
+
+    if (print_stream) {
+        std::printf("\n[Prefill: %zu tok | %.1f tok/s | MTP K=%u]\nAssistant> ",
+                    prompt_ids.size(), (prompt_ids.size() * 1000.0) / std::max(prefill_ms, 1e-3),
+                    (draft_k > 0 && model.mtp_available()) ? draft_k : 0u);
+        std::fflush(stdout);
+    }
+
+    auto is_stop = [&](int32_t tid) {
+        if (tid == tokenizer.eos_token_id()) return true;
+        const std::string piece = tokenizer.decode_token(tid);
+        return (piece == "<|im_end|>" || piece == "<|endoftext|>");
+    };
+
+    double   gen_ms         = 0.0;
+    uint32_t rounds         = 0;
+    uint64_t total_accepted = 0;
+    uint64_t total_drafted  = 0;
+    uint64_t uniq_exps_acc  = 0;
+    uint64_t hot_exps_acc   = 0;
+    uint64_t tot_exps_acc   = 0;
+    double   draft_ms_acc   = 0.0;
+    double   verify_ms_acc  = 0.0;
+    double   stage_ms_acc   = 0.0;
+    double   cpu_moe_ms_acc = 0.0;
+    double   lm_sync_ms_acc = 0.0;
+    double   mtp_ref_ms_acc = 0.0;
+
+    auto emit = [&](int32_t tid) -> bool {
+        if (is_stop(tid)) return false;
+        out.tokens.push_back(tid);
+        if (print_stream) {
+            const std::string piece = tokenizer.decode_token(tid);
+            std::printf("%s", piece.c_str());
+            std::fflush(stdout);
+        }
+        return out.tokens.size() < max_gen;
+    };
+
+    if (!emit(cur_tok)) return out;
+
+    while (out.tokens.size() < max_gen) {
+        if (draft_k > 0 && model.mtp_available()) {
+            const auto sr = model.speculative_decode_step(cur_tok, pos, draft_k, sampler);
+            gen_ms         += sr.total_ms;
+            draft_ms_acc   += sr.draft_ms;
+            verify_ms_acc  += sr.verify_ms;
+            stage_ms_acc   += sr.stage_wait_ms;
+            cpu_moe_ms_acc += sr.cpu_moe_ms;
+            lm_sync_ms_acc += sr.lm_sync_ms;
+            mtp_ref_ms_acc += sr.mtp_refresh_ms;
+            total_accepted += sr.accepted_drafts;
+            total_drafted  += sr.drafted_count;
+            uniq_exps_acc  += sr.unique_experts_sum;
+            hot_exps_acc   += sr.hot_experts_sum;
+            tot_exps_acc   += sr.total_experts_sum;
+            ++rounds;
+
+            bool keep_going = true;
+            for (int32_t tid : sr.emitted_tokens) {
+                cur_tok = tid;
+                if (!emit(tid)) { keep_going = false; break; }
+            }
+            if (!keep_going) break;
+        } else {
+            const auto st = model.forward_token(cur_tok, pos++, sampler);
+            gen_ms += st.elapsed_ms;
+            ++rounds;
+            cur_tok = st.next_token_id;
+            if (!emit(cur_tok)) break;
+        }
+    }
+
+    const size_t gen_count = (out.tokens.size() > 1) ? (out.tokens.size() - 1) : 0;
+    if (gen_count > 0 && gen_ms > 0.0) {
+        out.tok_s          = (gen_count * 1000.0) / gen_ms;
+        out.accept_rate    = total_drafted > 0 ? (100.0 * total_accepted / total_drafted) : 0.0;
+        out.avg_emitted    = rounds > 0 ? (static_cast<double>(gen_count) / rounds) : 1.0;
+        out.avg_uniq_exps  = rounds > 0 ? (static_cast<double>(uniq_exps_acc) / (rounds * 40.0)) : 8.0;
+        out.hot_hit_pct    = tot_exps_acc > 0 ? (100.0 * hot_exps_acc / tot_exps_acc) : 0.0;
+        out.avg_draft_ms   = rounds > 0 ? (draft_ms_acc / rounds) : 0.0;
+        out.avg_verify_ms  = rounds > 0 ? (verify_ms_acc / rounds) : 0.0;
+        out.avg_stage_ms   = rounds > 0 ? (stage_ms_acc / rounds) : 0.0;
+        out.avg_cpu_moe_ms = rounds > 0 ? (cpu_moe_ms_acc / rounds) : 0.0;
+        out.avg_lm_sync_ms = rounds > 0 ? (lm_sync_ms_acc / rounds) : 0.0;
+        out.avg_mtp_ref_ms = rounds > 0 ? (mtp_ref_ms_acc / rounds) : 0.0;
+    }
+
+    if (print_stream && gen_count > 0) {
+        if (draft_k > 0 && model.mtp_available()) {
+            std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | uniq_exp=%.1f/layer]\n",
+                        gen_count, gen_ms, out.tok_s, out.accept_rate, out.avg_emitted, out.avg_uniq_exps);
+        } else {
+            std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s]\n", gen_count, gen_ms, out.tok_s);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    try {
+        std::filesystem::path shard1 =
+            (argc > 1 && std::string_view(argv[1]).rfind("--", 0) != 0)
+                ? std::filesystem::path(argv[1])
+                : std::filesystem::path(R"(D:\QWEN 4\UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf)");
+
+        qwen4::LoaderConfig lcfg{};
+        lcfg.shard_paths = { shard1 };
+
+        std::printf("[Engine] Loading Qwen4-35B-A3B shards...\n");
+        qwen4::TierLoader loader;
+        loader.load(lcfg);
+
+        const auto& st = loader.stats();
+        constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+        std::printf("[Engine] Tier 1 (VRAM): %zu tensors | %.2f GiB\n", st.vram_tensors, st.vram_bytes / GiB);
+        std::printf("[Engine] Tier 2 (RAM) : %zu tensors | %.2f GiB (%s)\n",
+                    st.ram_tensors, st.ram_bytes / GiB,
+                    st.ram_mmap ? "read-only mmap" : (st.ram_locked ? "VirtualLock" : "unlocked"));
+        std::printf("[Engine] Tier 3 (NVMe): %zu tensors | %.2f GiB (mmap)\n", st.nvme_tensors, st.nvme_bytes / GiB);
+
+        qwen4::GgufTokenizer tokenizer;
+        tokenizer.load(loader.primary_gguf_ctx());
+
+        qwen4::PhysicalCorePool pool(8);
+        qwen4::ModelConfig mcfg{};
+        mcfg.hot_cache_vram_bytes     = 0;
+        mcfg.hot_promote_thresh       = 0;
+        mcfg.max_promotions_per_token = 0;
+        qwen4::Qwen4Model model(loader, pool, mcfg);
+
+        size_t vram_free = 0, vram_total = 0;
+        cudaMemGetInfo(&vram_free, &vram_total);
+        std::printf("[Engine] Layer-40 MTP GPU Head: %s | VRAM free: %.2f / %.2f GiB\n",
+                    model.mtp_available() ? "READY (Tier-1 VRAM)" : "unavailable",
+                    vram_free / GiB, vram_total / GiB);
+
+        probe_hardware_roofline(loader, pool);
+
+        if (model.mtp_available()) {
+            model.set_hot_cache_enabled(false);
+
+            qwen4::SamplerParams greedy{};
+            greedy.temperature = 0.0f;
+            const std::string bench_prompt = "implement binary search in c++";
+            constexpr uint32_t kBenchToks  = 160;
+
+            std::printf("\n=== System 0 Clean Baseline Benchmark (%u greedy tokens) ===\n", kBenchToks);
+            run_generation(model, tokenizer, bench_prompt, greedy, 0, 24, false);
+
+            const auto r0 = run_generation(model, tokenizer, bench_prompt, greedy, 0, kBenchToks, false);
+            std::printf("  [Baseline K=0] %.2f tok/s\n", r0.tok_s);
+
+            uint32_t best_k = 0;
+            double   best_s = r0.tok_s;
+
+            for (uint32_t k : {1u, 2u, 3u}) {
+                const auto rk = run_generation(model, tokenizer, bench_prompt, greedy, k, kBenchToks, false);
+                const bool exact = (rk.tokens == r0.tokens);
+                const double other_ms = rk.avg_verify_ms - (rk.avg_stage_ms + rk.avg_cpu_moe_ms + rk.avg_lm_sync_ms + rk.avg_mtp_ref_ms);
+                std::printf("  [MTP      K=%u] %.2f tok/s (%.2fx) | exact=%s | accept=%.1f%% | %.2f tok/rnd | uniq=%.1f/%u | draft=%.1fms verify=%.1fms (gpu_wait=%.1f cpu=%.1f lm=%.1f mtp_ref=%.1f other=%.1f)\n",
+                            k, rk.tok_s, rk.tok_s / std::max(r0.tok_s, 1e-6),
+                            exact ? "PASS" : "DIFF",
+                            rk.accept_rate, rk.avg_emitted, rk.avg_uniq_exps, (k + 1) * 8,
+                            rk.avg_draft_ms, rk.avg_verify_ms,
+                            rk.avg_stage_ms, rk.avg_cpu_moe_ms, rk.avg_lm_sync_ms, rk.avg_mtp_ref_ms, other_ms);
+                if (!exact) {
+                    const size_t nmin = std::min(r0.tokens.size(), rk.tokens.size());
+                    size_t diff_i = nmin;
+                    for (size_t i = 0; i < nmin; ++i) {
+                        if (r0.tokens[i] != rk.tokens[i]) { diff_i = i; break; }
+                    }
+                    if (diff_i < nmin) {
+                        std::printf("      -> first diff at tok %zu/%zu: base=%d ('%s') vs mtp=%d ('%s')\n",
+                                    diff_i, nmin, r0.tokens[diff_i], tokenizer.decode_token(r0.tokens[diff_i]).c_str(),
+                                    rk.tokens[diff_i], tokenizer.decode_token(rk.tokens[diff_i]).c_str());
+                    }
+                }
+                if (rk.tok_s > best_s) {
+                    best_s = rk.tok_s;
+                    best_k = k;
+                }
+            }
+
+            qwen4::SamplerParams stoch_bench{};
+            stoch_bench.temperature = 0.6f;
+            stoch_bench.top_k       = 20;
+            stoch_bench.top_p       = 0.95f;
+            const auto rs = run_generation(model, tokenizer, bench_prompt, stoch_bench, best_k, kBenchToks, false);
+            const double stoch_other_ms = rs.avg_verify_ms - (rs.avg_stage_ms + rs.avg_cpu_moe_ms + rs.avg_lm_sync_ms + rs.avg_mtp_ref_ms);
+            std::printf("  [Stoch T=0.6 K=%u] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd | uniq=%.1f/%u | draft=%.1fms verify=%.1fms (gpu_wait=%.1f cpu=%.1f lm=%.1f mtp_ref=%.1f other=%.1f)\n",
+                        best_k, rs.tok_s, rs.accept_rate, rs.avg_emitted, rs.avg_uniq_exps, (best_k + 1) * 8,
+                        rs.avg_draft_ms, rs.avg_verify_ms,
+                        rs.avg_stage_ms, rs.avg_cpu_moe_ms, rs.avg_lm_sync_ms, rs.avg_mtp_ref_ms, stoch_other_ms);
+
+            std::printf("\n[Engine] Interactive chat ready using MTP K=%u (%.2f tok/s peak)\n", best_k, best_s);
+
+            qwen4::SamplerParams chat_sampler{};
+            chat_sampler.temperature = 0.6f;
+            chat_sampler.top_k       = 20;
+            chat_sampler.top_p       = 0.95f;
+
+            std::string line;
+            for (;;) {
+                std::printf("\nUser> ");
+                std::fflush(stdout);
+                if (!std::getline(std::cin, line) || line == "exit" || line == "quit") break;
+                if (line.empty()) continue;
+                run_generation(model, tokenizer, line, chat_sampler, best_k, 1024, true);
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[Fatal] %s\n", e.what());
+        return 1;
+    }
+}

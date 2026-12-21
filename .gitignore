@@ -1,0 +1,33 @@
+# Build directories & CMake artifacts
+build/
+out/
+CMakeUserPresets.json
+cmake-build-*/
+
+# Compiled binaries, libraries, and object files
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.so
+*.a
+*.o
+
+# Model weights, shards, and scratch dumps (NEVER commit GGUFs!)
+*.gguf
+*.bin
+*.safetensors
+schema.txt
+*.log
+
+# IDE & OS files
+.vs/
+.vscode/
+*.sln
+*.vcxproj*
+*.user
+Thumbs.db
+.DS_Store

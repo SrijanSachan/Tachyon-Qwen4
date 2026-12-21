@@ -1,0 +1,395 @@
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "cpu_pool.hpp"
+#include "moe_dispatcher.hpp"
+#include "ngram_prefetch.hpp"
+#include "tier_loader.hpp"
+#include "vram_expert_cache.hpp"
+
+namespace qwen4 {
+
+constexpr uint32_t kMaxDraftK      = 3;
+constexpr uint32_t kMaxVerifyBatch = kMaxDraftK + 1;
+
+struct SamplerParams {
+    float    temperature = 0.0f;
+    uint32_t top_k       = 20;
+    float    top_p       = 0.95f;
+    uint64_t seed        = 42;
+};
+
+struct ArchFlags {
+    float hc_down_scale        = 0.25f;
+    float hc_mix_scale         = 0.25f;
+    float hc_inject_scale      = 0.25f;
+    bool  gdn_tiled_qk         = true;
+    bool  gdn_sigmoid_gate     = true;
+    bool  gdn_swap_ba          = false;
+    bool  gdn_rev_conv         = false;
+    bool  qsa_rope_interleaved = true;
+    bool  qsa_kv_mod           = false;
+    bool  moe_norm_topk        = true;
+    bool  enable_ple           = true;
+    bool  ple_disable_conv     = false;
+    bool  ple_rev_conv         = false;
+    bool  ple_rev_mult         = false;
+    bool  ple_sqrt_signed_gate = true;
+    bool  mtp_global_hnorm     = true;
+    bool  mtp_swap_eh          = false;
+};
+
+struct ModelConfig {
+    uint32_t  num_layers               = 40;
+    uint32_t  hidden_dim               = 2048;
+    uint32_t  hc_count                 = 4;
+    uint32_t  hc_low_rank              = 256;
+    uint32_t  ffn_dim                  = 512;
+    uint32_t  num_experts              = 256;
+    uint32_t  top_k                    = 8;
+    uint32_t  vocab_size               = 248320;
+    uint32_t  full_attn_interval       = 4;
+    uint32_t  rope_dim                 = 64;
+    float     rope_freq_base           = 1.0e7f;
+    float     rms_eps                  = 1.0e-6f;
+    uint32_t  max_seq_len              = 4096;
+    ArchFlags arch{};
+    size_t    hot_cache_vram_bytes     = 0;
+    uint64_t  hot_promote_thresh       = 0;
+    uint32_t  max_promotions_per_token = 0;
+};
+
+struct ForwardStats {
+    int32_t  next_token_id     = 0;
+    uint32_t total_hot_hits    = 0;
+    uint32_t total_cold_misses = 0;
+    bool     ple_prefetched    = false;
+    double   elapsed_ms        = 0.0;
+};
+
+struct SpecStepResult {
+    std::vector<int32_t> emitted_tokens;
+    uint32_t             accepted_drafts     = 0;
+    uint32_t             drafted_count       = 0;
+    uint32_t             unique_experts_sum  = 0;
+    uint32_t             hot_experts_sum     = 0;
+    uint32_t             total_experts_sum   = 0;
+    double               draft_ms            = 0.0;
+    double               verify_ms           = 0.0;
+    double               stage_wait_ms       = 0.0;
+    double               cpu_moe_ms          = 0.0;
+    double               lm_sync_ms          = 0.0;
+    double               mtp_refresh_ms      = 0.0;
+    double               total_ms            = 0.0;
+};
+
+struct MtpOracleStats {
+    uint32_t steps       = 0;
+    uint32_t top1_hits   = 0;
+    uint32_t top5_hits   = 0;
+    double   avg_mtp_ms  = 0.0;
+};
+
+class Qwen4Model {
+public:
+    Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const ModelConfig& cfg = ModelConfig{});
+    ~Qwen4Model();
+
+    Qwen4Model(const Qwen4Model&)            = delete;
+    Qwen4Model& operator=(const Qwen4Model&) = delete;
+
+    void reset_state();
+    void set_arch_flags(const ArchFlags& flags);
+
+    ForwardStats forward_token(int32_t token_id, uint32_t pos, const SamplerParams& sampler = SamplerParams{});
+    float        last_token_nll(int32_t target_id);
+
+    [[nodiscard]] bool mtp_available() const noexcept { return mtp_ready_; }
+
+    int32_t prefill_with_mtp(
+        const std::vector<int32_t>& prompt_ids,
+        const SamplerParams&        sampler,
+        uint32_t&                   out_next_pos,
+        double*                     out_prefill_ms = nullptr
+    );
+
+    SpecStepResult speculative_decode_step(
+        int32_t              cur_token,
+        uint32_t&            pos_inout,
+        uint32_t             draft_k,
+        const SamplerParams& sampler
+    );
+
+    MtpOracleStats evaluate_mtp_oracle(const std::vector<int32_t>& token_ids);
+
+    [[nodiscard]] const ModelConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] size_t hot_cache_capacity() const noexcept { return hot_arena_.capacity_experts(); }
+    [[nodiscard]] size_t hot_cache_resident() const noexcept { return hot_arena_.resident_experts(); }
+
+    void set_hot_cache_enabled(bool enabled) noexcept { hot_cache_enabled_ = enabled; }
+    [[nodiscard]] bool hot_cache_enabled() const noexcept { return hot_cache_enabled_; }
+    void clear_hot_cache() { hot_arena_.clear(moe_.hot_cache(), stream_); }
+    void set_hot_promotions_enabled(bool enabled) noexcept { hot_promotions_enabled_ = enabled; }
+
+private:
+    struct LayerWeights {
+        bool is_qsa = false;
+
+        const TensorDescriptor* hc_attn_norm        = nullptr;
+        const TensorDescriptor* hc_attn_down_inject = nullptr;
+        const TensorDescriptor* hc_attn_up          = nullptr;
+        const TensorDescriptor* hc_ffn_norm         = nullptr;
+        const TensorDescriptor* hc_ffn_down_inject  = nullptr;
+        const TensorDescriptor* hc_ffn_up           = nullptr;
+
+        const TensorDescriptor* attn_qkv_gate  = nullptr;
+        const TensorDescriptor* ssm_conv1d     = nullptr;
+        const TensorDescriptor* ssm_beta_alpha = nullptr;
+        const TensorDescriptor* ssm_a          = nullptr;
+        const TensorDescriptor* ssm_dt_bias    = nullptr;
+        const TensorDescriptor* ssm_norm       = nullptr;
+        const TensorDescriptor* ssm_out        = nullptr;
+
+        const TensorDescriptor* attn_q      = nullptr;
+        const TensorDescriptor* attn_k      = nullptr;
+        const TensorDescriptor* attn_v      = nullptr;
+        const TensorDescriptor* attn_q_norm = nullptr;
+        const TensorDescriptor* attn_k_norm = nullptr;
+        const TensorDescriptor* attn_output = nullptr;
+
+        const TensorDescriptor* ffn_gate_inp       = nullptr;
+        const TensorDescriptor* ffn_gate_inp_shexp = nullptr;
+        const TensorDescriptor* ffn_gate_shexp     = nullptr;
+        const TensorDescriptor* ffn_up_shexp       = nullptr;
+        const TensorDescriptor* ffn_down_shexp     = nullptr;
+        LayerMoEWeights         moe_exps{};
+    };
+
+    struct MtpWeights {
+        const TensorDescriptor* nextn_enorm        = nullptr;
+        const TensorDescriptor* nextn_hnorm        = nullptr;
+        const TensorDescriptor* nextn_eh_proj      = nullptr;
+        const TensorDescriptor* nextn_hc_head_norm = nullptr;
+        const TensorDescriptor* nextn_hc_head_down = nullptr;
+        const TensorDescriptor* nextn_hc_head_up   = nullptr;
+
+        const TensorDescriptor* hc_attn_norm        = nullptr;
+        const TensorDescriptor* hc_attn_down_inject = nullptr;
+        const TensorDescriptor* hc_attn_up          = nullptr;
+        const TensorDescriptor* hc_ffn_norm         = nullptr;
+        const TensorDescriptor* hc_ffn_down_inject  = nullptr;
+        const TensorDescriptor* hc_ffn_up           = nullptr;
+
+        const TensorDescriptor* attn_q      = nullptr;
+        const TensorDescriptor* attn_k      = nullptr;
+        const TensorDescriptor* attn_v      = nullptr;
+        const TensorDescriptor* attn_q_norm = nullptr;
+        const TensorDescriptor* attn_k_norm = nullptr;
+        const TensorDescriptor* attn_output = nullptr;
+
+        const TensorDescriptor* ffn_gate_inp       = nullptr;
+        const TensorDescriptor* ffn_gate_inp_shexp = nullptr;
+        const TensorDescriptor* ffn_gate_shexp     = nullptr;
+        const TensorDescriptor* ffn_up_shexp       = nullptr;
+        const TensorDescriptor* ffn_down_shexp     = nullptr;
+        const TensorDescriptor* ffn_gate_exps      = nullptr;
+        const TensorDescriptor* ffn_up_exps        = nullptr;
+        const TensorDescriptor* ffn_down_exps      = nullptr;
+    };
+
+    struct SparseProb {
+        int32_t token = 0;
+        float   prob  = 0.0f;
+    };
+
+    enum class LogitMode : uint8_t {
+        None     = 0,
+        LastOnly = 1,
+        All      = 2
+    };
+
+    struct StateSnapshot {
+        std::vector<float*>    d_conv_states;
+        std::vector<float*>    d_ssm_states;
+        float*                 d_ple_ring = nullptr;
+        std::array<int32_t, 3> token_hist{248044, 248044, 248044};
+    };
+
+    const TensorDescriptor* require_tensor(const TierLoader& loader, const std::string& name);
+    std::array<uint64_t, 16> compute_ple_ngram_rows(int32_t token_id);
+    int32_t sample_logits_cpu(const SamplerParams& sampler);
+
+    std::vector<SparseProb> build_sparse_dist(const float* logits, const SamplerParams& sampler);
+    std::vector<SparseProb> build_sparse_dist_from_topk(
+        const float* vals, const int32_t* ids, uint32_t k, const SamplerParams& sampler
+    );
+    std::vector<SparseProb> sample_dist_from_device_logits(
+        const float* d_logits_ptr, const SamplerParams& sampler
+    );
+    int32_t sample_from_sparse(const std::vector<SparseProb>& dist);
+
+    int32_t mtp_forward_step(
+        const float*             d_prev_H_8192,
+        int32_t                  next_token_id,
+        uint32_t                 mtp_pos,
+        bool                     compute_logits,
+        const SamplerParams&     sampler,
+        std::vector<SparseProb>* out_dist = nullptr
+    );
+
+    void forward_verify_batch(
+        const int32_t* tokens,
+        uint32_t       n_tokens,
+        uint32_t       start_pos,
+        bool           save_snapshots,
+        LogitMode      logit_mode,
+        uint32_t&      out_unique_experts,
+        uint32_t&      out_total_experts,
+        uint32_t*      out_hot_experts   = nullptr,
+        double*        out_stage_wait_ms = nullptr,
+        double*        out_cpu_moe_ms    = nullptr
+    );
+
+    void restore_snapshot(uint32_t snap_idx);
+
+    ModelConfig        cfg_;
+    MoEDispatcher      moe_;
+    VramHotExpertArena hot_arena_;
+    NgramPrefetcher    ngram_prefetcher_;
+    cudaStream_t       stream_            = nullptr;
+    cudaEvent_t        batch_stage_event_ = nullptr;
+
+    uint32_t                 ple_layer_idx_  = 1;
+    int32_t                  ple_eos_id_     = 248044;
+    std::array<uint64_t, 3>  ple_mult_{};
+    std::array<uint64_t, 16> ple_head_vocab_{};
+    std::array<uint64_t, 16> ple_head_offset_{};
+    bool                     ple_assets_ok_  = false;
+
+    std::array<int32_t, 3>   token_hist_{248044, 248044, 248044};
+    std::vector<float>       h_logits_;
+    float*                   h_ple_embd_pinned_ = nullptr;
+    std::mt19937             rng_{42};
+
+    const TensorDescriptor* token_embd_     = nullptr;
+    const TensorDescriptor* output_hc_norm_ = nullptr;
+    const TensorDescriptor* output_hc_down_ = nullptr;
+    const TensorDescriptor* output_hc_up_   = nullptr;
+    const TensorDescriptor* output_weight_  = nullptr;
+
+    const TensorDescriptor* ple_key_        = nullptr;
+    const TensorDescriptor* ple_value_      = nullptr;
+    const TensorDescriptor* ple_norm_query_ = nullptr;
+    const TensorDescriptor* ple_norm_key_   = nullptr;
+    const TensorDescriptor* ple_norm_conv_  = nullptr;
+    const TensorDescriptor* ple_conv1d_     = nullptr;
+
+    std::vector<LayerWeights> layers_;
+    MtpWeights                mtp_{};
+    bool                      mtp_ready_ = false;
+
+    std::vector<float*> d_conv_states_;
+    std::vector<float*> d_ssm_states_;
+    std::vector<half*>  d_k_caches_;
+    std::vector<half*>  d_v_caches_;
+
+    float*   d_ple_embd_      = nullptr;
+    float*   d_ple_k_8192_    = nullptr;
+    float*   d_ple_v_2048_    = nullptr;
+    float*   d_ple_q_norm_    = nullptr;
+    float*   d_ple_k_norm_    = nullptr;
+    float*   d_ple_gated_     = nullptr;
+    float*   d_ple_conv_in_   = nullptr;
+    float*   d_ple_conv_ring_ = nullptr;
+
+    float*   d_streams_4x_    = nullptr;
+    float*   d_hc_norm_       = nullptr;
+    float*   d_hc_down_260_   = nullptr;
+    float*   d_hc_up_4x_      = nullptr;
+    float*   d_branch_in_     = nullptr;
+    float*   d_branch_out_    = nullptr;
+    float*   d_qkv_gate_      = nullptr;
+    float*   d_qkv_conv_tmp_  = nullptr;
+    float*   d_beta_alpha_    = nullptr;
+    float*   d_attn_tmp_4096_ = nullptr;
+    float*   d_q_tmp_4096_    = nullptr;
+    float*   d_k_tmp_512_     = nullptr;
+    float*   d_v_tmp_512_     = nullptr;
+    float*   d_router_logits_ = nullptr;
+    int32_t* d_topk_idx_      = nullptr;
+    float*   d_topk_wt_       = nullptr;
+    float*   d_shexp_gate_s_  = nullptr;
+    float*   d_ffn_gate_      = nullptr;
+    float*   d_ffn_up_        = nullptr;
+    float*   d_gpu_moe_out_   = nullptr;
+    float*   d_logits_        = nullptr;
+    int32_t* d_next_token_    = nullptr;
+
+    half*    d_mtp_k_cache_       = nullptr;
+    half*    d_mtp_v_cache_       = nullptr;
+    float*   d_mtp_prev_H_        = nullptr;
+    float*   d_mtp_streams_4x_    = nullptr;
+    float*   d_mtp_e_raw_         = nullptr;
+    float*   d_mtp_e_norm_        = nullptr;
+    float*   d_mtp_h_norm_        = nullptr;
+    float*   d_mtp_eh_4x4096_     = nullptr;
+
+    float*   d_batch_streams_4x_    = nullptr;
+    float*   d_batch_saved_H_       = nullptr;
+    float*   d_batch_hc_norm_       = nullptr;
+    float*   d_batch_hc_down_260_   = nullptr;
+    float*   d_batch_hc_up_4x_      = nullptr;
+    float*   d_batch_branch_in_     = nullptr;
+    float*   d_batch_branch_out_    = nullptr;
+    float*   d_batch_qkv_gate_      = nullptr;
+    float*   d_batch_qkv_conv_      = nullptr;
+    float*   d_batch_beta_alpha_    = nullptr;
+    float*   d_batch_k_tmp_512_     = nullptr;
+    float*   d_batch_v_tmp_512_     = nullptr;
+    float*   d_batch_attn_tmp_4096_ = nullptr;
+    float*   d_batch_router_logits_ = nullptr;
+    float*   d_batch_shexp_gate_s_  = nullptr;
+    float*   d_batch_ffn_gate_      = nullptr;
+    float*   d_batch_ffn_up_        = nullptr;
+    float*   d_batch_gpu_moe_out_   = nullptr;
+    int32_t* d_batch_topk_idx_      = nullptr;
+    float*   d_batch_topk_wt_       = nullptr;
+    float*   d_batch_logits_        = nullptr;
+    int32_t* d_batch_argmax_        = nullptr;
+
+    float*   h_batch_hidden_in_        = nullptr;
+    int32_t* h_batch_topk_idx_         = nullptr;
+    float*   h_batch_topk_wt_          = nullptr;
+    float*   h_batch_cpu_out_          = nullptr;
+    float*   d_mapped_batch_hidden_in_ = nullptr;
+    int32_t* d_mapped_batch_topk_idx_  = nullptr;
+    float*   d_mapped_batch_topk_wt_   = nullptr;
+    float*   d_mapped_batch_cpu_out_   = nullptr;
+
+    uint32_t topk_stage_blocks_ = 0;
+    float*   d_topk_stage_vals_ = nullptr;
+    int32_t* d_topk_stage_ids_  = nullptr;
+    float*   d_topk_out_vals_   = nullptr;
+    int32_t* d_topk_out_ids_    = nullptr;
+    float*   h_topk_out_vals_   = nullptr;
+    int32_t* h_topk_out_ids_    = nullptr;
+
+    float*   d_hot_in_               = nullptr;
+    float*   d_hot_out_              = nullptr;
+    bool     hot_cache_enabled_      = true;
+    bool     hot_promotions_enabled_ = true;
+    uint64_t hot_decay_counter_      = 0;
+
+    std::array<StateSnapshot, kMaxDraftK> snapshots_{};
+};
+
+} // namespace qwen4
