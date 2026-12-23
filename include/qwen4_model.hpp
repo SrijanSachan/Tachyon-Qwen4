@@ -13,6 +13,7 @@
 #include "cpu_pool.hpp"
 #include "moe_dispatcher.hpp"
 #include "ngram_prefetch.hpp"
+#include "suffix_matcher.hpp"
 #include "tier_loader.hpp"
 #include "vram_expert_cache.hpp"
 
@@ -76,10 +77,20 @@ struct ForwardStats {
     double   elapsed_ms        = 0.0;
 };
 
+struct SpecConfig {
+    uint32_t shortlist_vocab  = 131072; // 0 = full 248320 vocab; 131072 (+ special tail) covers English+C++ BPE (~2x faster draft LM)
+    bool     adaptive_k       = false;  // confidence-gated early stop in [1 .. draft_k]
+    bool     use_suffix_draft = false;  // zero-cost 3/4-gram online suffix matcher
+    float    k2_conf_thresh   = 0.60f;  // min raw T=1.0 prob after k=1 to draft a 2nd token (K=2)
+    float    k3_conf_thresh   = 0.78f;  // min raw T=1.0 prob after k=2 to extend to a 3rd token (K=3)
+    float    cum_conf_thresh  = 0.58f;  // min cumulative raw T=1.0 prob to extend past K=2
+};
+
 struct SpecStepResult {
     std::vector<int32_t> emitted_tokens;
     uint32_t             accepted_drafts     = 0;
     uint32_t             drafted_count       = 0;
+    bool                 used_suffix         = false;
     uint32_t             unique_experts_sum  = 0;
     uint32_t             hot_experts_sum     = 0;
     uint32_t             total_experts_sum   = 0;
@@ -109,6 +120,8 @@ public:
 
     void reset_state();
     void set_arch_flags(const ArchFlags& flags);
+    void set_spec_config(const SpecConfig& scfg) noexcept { spec_cfg_ = scfg; }
+    [[nodiscard]] const SpecConfig& spec_config() const noexcept { return spec_cfg_; }
 
     ForwardStats forward_token(int32_t token_id, uint32_t pos, const SamplerParams& sampler = SamplerParams{});
     float        last_token_nll(int32_t target_id);
@@ -244,6 +257,9 @@ private:
     std::vector<SparseProb> sample_dist_from_device_logits(
         const float* d_logits_ptr, const SamplerParams& sampler
     );
+    std::vector<SparseProb> sample_dist_from_device_logits_n(
+        const float* d_logits_ptr, uint32_t vocab_n, const SamplerParams& sampler
+    );
     int32_t sample_from_sparse(const std::vector<SparseProb>& dist);
 
     int32_t mtp_forward_step(
@@ -252,7 +268,8 @@ private:
         uint32_t                 mtp_pos,
         bool                     compute_logits,
         const SamplerParams&     sampler,
-        std::vector<SparseProb>* out_dist = nullptr
+        std::vector<SparseProb>* out_dist = nullptr,
+        float*                   out_top1_conf = nullptr
     );
 
     void forward_verify_batch(
@@ -402,6 +419,14 @@ private:
 
     std::array<std::array<VerifyGraphSet, 2>, kMaxVerifyBatch> verify_graphs_{};
     std::array<cudaGraphExec_t, kMaxDraftK>                    snap_restore_graphs_{};
+    cudaGraphExec_t mtp_graph_pre_              = nullptr;
+    cudaGraphExec_t mtp_graph_post_refresh_     = nullptr;
+    cudaGraphExec_t mtp_graph_post_draft_full_  = nullptr;
+    cudaGraphExec_t mtp_graph_post_draft_short_ = nullptr;
+    uint32_t        mtp_graph_short_n_          = 0;
+
+    SpecConfig      spec_cfg_{};
+    SuffixMatcher   suffix_matcher_{};
 };
 
 } // namespace qwen4

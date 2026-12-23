@@ -41,6 +41,8 @@ struct BenchRun {
     double               avg_cpu_moe_ms = 0.0;
     double               avg_lm_sync_ms = 0.0;
     double               avg_mtp_ref_ms = 0.0;
+    double               avg_draft_k    = 0.0;
+    double               suffix_pct     = 0.0;
 };
 
 void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCorePool& pool) {
@@ -218,6 +220,7 @@ BenchRun run_generation(
     double   cpu_moe_ms_acc = 0.0;
     double   lm_sync_ms_acc = 0.0;
     double   mtp_ref_ms_acc = 0.0;
+    uint64_t suffix_rounds   = 0;
 
     auto emit = [&](int32_t tid) -> bool {
         if (is_stop(tid)) return false;
@@ -247,6 +250,7 @@ BenchRun run_generation(
             uniq_exps_acc  += sr.unique_experts_sum;
             hot_exps_acc   += sr.hot_experts_sum;
             tot_exps_acc   += sr.total_experts_sum;
+            if (sr.used_suffix) ++suffix_rounds;
             ++rounds;
 
             bool keep_going = true;
@@ -277,6 +281,8 @@ BenchRun run_generation(
         out.avg_cpu_moe_ms = rounds > 0 ? (cpu_moe_ms_acc / rounds) : 0.0;
         out.avg_lm_sync_ms = rounds > 0 ? (lm_sync_ms_acc / rounds) : 0.0;
         out.avg_mtp_ref_ms = rounds > 0 ? (mtp_ref_ms_acc / rounds) : 0.0;
+        out.avg_draft_k    = rounds > 0 ? (static_cast<double>(total_drafted) / rounds) : 0.0;
+        out.suffix_pct     = rounds > 0 ? (100.0 * suffix_rounds / rounds) : 0.0;
     }
 
     if (print_stream && gen_count > 0) {
@@ -388,7 +394,31 @@ int main(int argc, char** argv) {
                         best_k, rs.tok_s, rs.accept_rate, rs.avg_emitted, rs.avg_uniq_exps, (best_k + 1) * 8,
                         rs.avg_draft_ms, rs.avg_verify_ms,
                         rs.avg_stage_ms, rs.avg_cpu_moe_ms, rs.avg_lm_sync_ms, rs.avg_mtp_ref_ms, stoch_other_ms);
+                        {
+                            qwen4::SpecConfig sc{};
+                            sc.shortlist_vocab = 131072;
+                            sc.adaptive_k       = true;
+                            sc.use_suffix_draft = true;
+                            model.set_spec_config(sc);
 
+                            const auto ra = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                            const double a_other = ra.avg_verify_ms - (ra.avg_stage_ms + ra.avg_cpu_moe_ms + ra.avg_lm_sync_ms + ra.avg_mtp_ref_ms);
+                            std::printf("  [Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                        ra.tok_s, ra.tok_s / std::max(r0.tok_s, 1e-6),
+                                        ra.accept_rate, ra.avg_emitted, ra.avg_draft_k, ra.suffix_pct, ra.avg_uniq_exps,
+                                        ra.avg_draft_ms, ra.avg_verify_ms,
+                                        ra.avg_stage_ms, ra.avg_cpu_moe_ms, ra.avg_lm_sync_ms, ra.avg_mtp_ref_ms, a_other);
+
+                            const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
+                            const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
+                            std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                        ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps,
+                                        ras.avg_draft_ms, ras.avg_verify_ms,
+                                        ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
+
+                            best_k = 3; // Interactive chat uses Adaptive K<=3 + Suffix Matcher
+                        }
+                                                                            
             std::printf("\n[Engine] Interactive chat ready using MTP K=%u (%.2f tok/s peak)\n", best_k, best_s);
 
             qwen4::SamplerParams chat_sampler{};
