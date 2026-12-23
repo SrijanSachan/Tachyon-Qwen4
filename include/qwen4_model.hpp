@@ -173,7 +173,7 @@ public:
     // Strike #1: Static blk.0..23 IQ3_S VRAM Hot-Expert Cache (WDDM-safe, CUDA-Graph-preserving)
     static constexpr uint32_t kHotLayerLimit = 24u;
     bool     load_hot_freq_file(const std::string& path);
-    bool     save_hot_freq_file(const std::string& path) const;
+    bool     save_hot_freq_file(const std::string& path);
     uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 480u, uint32_t min_free_vram_mib = 880u);
     void     clear_static_hot_cache();
     [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_; }

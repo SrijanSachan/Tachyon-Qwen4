@@ -831,7 +831,25 @@ bool Qwen4Model::load_hot_freq_file(const std::string& path) {
     return true;
 }
 
-bool Qwen4Model::save_hot_freq_file(const std::string& path) const {
+bool Qwen4Model::save_hot_freq_file(const std::string& path) {
+    // Cross-domain additive merge with gentle 0.75x decay of prior saved counts
+    {
+        std::ifstream ifs(path, std::ios::binary);
+        if (ifs) {
+            std::array<std::array<uint32_t, 256>, kHotLayerLimit> prev{};
+            ifs.read(reinterpret_cast<char*>(prev.data()), static_cast<std::streamsize>(sizeof(prev)));
+            if (ifs.gcount() == static_cast<std::streamsize>(sizeof(prev))) {
+                for (uint32_t l = 0; l < kHotLayerLimit; ++l) {
+                    for (uint32_t e = 0; e < 256u; ++e) {
+                        const uint64_t merged = (static_cast<uint64_t>(prev[l][e]) * 3ull) / 4ull
+                                              + static_cast<uint64_t>(expert_freq_[l][e]);
+                        expert_freq_[l][e] = static_cast<uint32_t>(std::min<uint64_t>(merged, UINT32_MAX));
+                    }
+                }
+            }
+        }
+    }
+
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char*>(expert_freq_.data()), static_cast<std::streamsize>(sizeof(expert_freq_)));
@@ -866,8 +884,9 @@ uint32_t Qwen4Model::build_static_iq3s_hot_cache(uint32_t max_budget_mib, uint32
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         return 0u;
     }
-    const size_t min_free_b = static_cast<size_t>(min_free_vram_mib) * 1024ull * 1024ull;
-    const size_t avail_b    = (free_b > min_free_b) ? (free_b - min_free_b) : 0u;
+    // Reserve an extra 48 MiB on top of min_free_vram_mib for CUDA Graph recapture headroom
+    const size_t reserve_b  = (static_cast<size_t>(min_free_vram_mib) + 48ull) * 1024ull * 1024ull;
+    const size_t avail_b    = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
     const size_t budget_b   = std::min<size_t>(avail_b, static_cast<size_t>(max_budget_mib) * 1024ull * 1024ull);
     const size_t per_exp_b  = gate_b + up_b + down_b;
     const size_t max_slots  = (per_exp_b > 0u) ? (budget_b / per_exp_b) : 0u;

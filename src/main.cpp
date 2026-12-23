@@ -585,7 +585,8 @@ static void run_chat_turn(
     const std::vector<int32_t>& nl2_ids,
     const std::vector<int32_t>& stop_tokens,
     uint32_t&                   chat_pos,
-    int32_t&                    pending_turn_end_tok
+    int32_t&                    pending_turn_end_tok,
+    bool&                       pending_unclosed_think
 ) {
     auto append_off_think = [&](std::vector<int32_t>& ids) {
         if (effort == EffortLevel::Off && think_open_id >= 0 && think_close_id >= 0) {
@@ -600,6 +601,7 @@ static void run_chat_turn(
     int32_t cur_tok    = 0;
 
     auto do_fresh_turn = [&]() {
+        pending_unclosed_think = false;
         auto prompt_ids = tokenizer.encode_chat_prompt(user_text);
         append_off_think(prompt_ids);
         cur_tok = model.prefill_with_mtp(prompt_ids, sampler, chat_pos, &prefill_ms);
@@ -614,10 +616,14 @@ static void run_chat_turn(
         std::vector<int32_t> delta;
         if (pending_turn_end_tok >= 0) {
             delta.push_back(pending_turn_end_tok);
+            if (pending_unclosed_think && think_close_id >= 0) {
+                delta.push_back(think_close_id);
+            }
             if (im_end_id >= 0 && pending_turn_end_tok != im_end_id && pending_turn_end_tok != tokenizer.eos_token_id()) {
                 delta.push_back(im_end_id);
             }
         }
+        pending_unclosed_think = false;
         const std::string turn_str = "\n<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n";
         const auto turn_ids = tokenizer.encode(turn_str);
         delta.insert(delta.end(), turn_ids.begin(), turn_ids.end());
@@ -659,6 +665,11 @@ static void run_chat_turn(
     uint64_t hot_exps_acc   = 0u;
     uint64_t tot_exps_acc   = 0u;
 
+    const uint32_t ctx_room    = (model.config().max_seq_len > chat_pos + 4u)
+                                     ? (model.config().max_seq_len - chat_pos - 4u)
+                                     : 0u;
+    const uint32_t eff_max_gen = std::min(max_gen, ctx_room);
+
     auto emit_tok = [&](int32_t tid) -> bool {
         if (is_stop(tid)) {
             pending_turn_end_tok = tid;
@@ -679,11 +690,11 @@ static void run_chat_turn(
             ++think_tokens;
             think_hist.push_back(tid);
         }
-        return gen_count < max_gen;
+        return gen_count < eff_max_gen;
     };
 
-    if (emit_tok(cur_tok)) {
-        while (gen_count < max_gen) {
+    if (eff_max_gen > 0u && emit_tok(cur_tok)) {
+        while (gen_count < eff_max_gen) {
             if (in_think && think_close_id >= 0) {
                 const bool loop_hit   = detect_think_loop(think_hist);
                 const bool budget_hit = (effort == EffortLevel::Low && think_tokens >= 192u);
@@ -728,6 +739,11 @@ static void run_chat_turn(
             if (!keep_going) break;
             pending_turn_end_tok = cur_tok;
         }
+    }
+
+    // If generation stopped while still inside <think>, close it cleanly on the next turn's delta
+    if (in_think && think_close_id >= 0) {
+        pending_unclosed_think = true;
     }
 
     if (gen_count > 0u && gen_ms > 0.0) {
@@ -1017,9 +1033,11 @@ int main(int argc, char** argv) {
                         model.static_hot_expert_count(),
                         run_bench ? "" : " (fast-boot; pass --bench for full suite)");
 
-            EffortLevel cur_effort           = EffortLevel::High;
-            uint32_t    chat_pos             = 0u;
-            int32_t     pending_turn_end_tok = -1;
+            EffortLevel cur_effort             = EffortLevel::High;
+            uint32_t    chat_pos               = 0u;
+            uint32_t    chat_max_tok           = 2048u;
+            int32_t     pending_turn_end_tok   = -1;
+            bool        pending_unclosed_think = false;
             qwen4::SamplerParams chat_sampler{};
             chat_sampler.temperature = 0.6f;
             chat_sampler.top_k       = 20;
@@ -1036,7 +1054,13 @@ int main(int argc, char** argv) {
 
                 if (line.front() == '/') {
                     if (line == "/help") {
-                        std::printf("[Commands] /effort [off|low|high] | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                        std::printf("[Commands] /effort [off|low|high] | /maxtok <N> | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                    } else if (line == "/maxtok") {
+                        std::printf("[MaxTok] Current: %u (use /maxtok <64..8192>)\n", chat_max_tok);
+                    } else if (line.rfind("/maxtok ", 0) == 0) {
+                        const long val = std::strtol(line.c_str() + 8, nullptr, 10);
+                        chat_max_tok = static_cast<uint32_t>(std::clamp<long>(val, 64L, 8192L));
+                        std::printf("[MaxTok] Set to %u\n", chat_max_tok);
                     } else if (line == "/effort") {
                         std::printf("[Effort] Current: %s (use /effort off|low|high)\n", effort_name(cur_effort));
                     } else if (line == "/effort off") {
@@ -1053,8 +1077,9 @@ int main(int argc, char** argv) {
                         std::printf("[Turbo] Cold rank-7 m=1 tail-skip: %s\n", model.turbo_tail_skip() ? "ON" : "OFF");
                     } else if (line == "/clear" || line == "/reset") {
                         model.reset_state();
-                        chat_pos             = 0u;
-                        pending_turn_end_tok = -1;
+                        chat_pos               = 0u;
+                        pending_turn_end_tok   = -1;
+                        pending_unclosed_think = false;
                         std::printf("[Chat] Conversation cleared (ctx=0)\n");
                     } else if (line == "/stats") {
                         size_t vf = 0, vt = 0;
@@ -1062,9 +1087,9 @@ int main(int argc, char** argv) {
                         const auto ps = model.ple_cache_stats();
                         const uint64_t ple_tot = ps.hits + ps.misses;
                         const double ple_pct = ple_tot > 0u ? (100.0 * ps.hits / ple_tot) : 0.0;
-                        std::printf("[Stats] VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | turbo=%s | spin=%uus\n",
+                        std::printf("[Stats] VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | maxtok=%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | turbo=%s | spin=%uus\n",
                                     vf / GiB, vt / GiB, model.static_hot_expert_count(),
-                                    chat_pos, model.config().max_seq_len,
+                                    chat_pos, model.config().max_seq_len, chat_max_tok,
                                     ps.direct_io ? "direct" : "mmap", ple_pct,
                                     static_cast<unsigned long long>(ps.hits),
                                     static_cast<unsigned long long>(ple_tot),
@@ -1085,9 +1110,10 @@ int main(int argc, char** argv) {
                 }
 
                 run_chat_turn(
-                    model, tokenizer, line, chat_sampler, best_k, 1024u,
+                    model, tokenizer, line, chat_sampler, best_k, chat_max_tok,
                     cur_effort, im_end_id, think_open_id, think_close_id,
-                    nl2_ids, stop_tokens, chat_pos, pending_turn_end_tok
+                    nl2_ids, stop_tokens, chat_pos, pending_turn_end_tok,
+                    pending_unclosed_think
                 );
             }
         }
