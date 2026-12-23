@@ -242,6 +242,17 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
                 moe_l0_err, moe_l24_err);
 }
 
+enum class EffortLevel { Off, Low, High };
+
+static const char* effort_name(EffortLevel e) noexcept {
+    switch (e) {
+        case EffortLevel::Off:  return "off";
+        case EffortLevel::Low:  return "low";
+        case EffortLevel::High: return "high";
+    }
+    return "high";
+}
+
 BenchRun run_generation(
     qwen4::Qwen4Model&          model,
     const qwen4::GgufTokenizer& tokenizer,
@@ -249,10 +260,24 @@ BenchRun run_generation(
     const qwen4::SamplerParams& sampler,
     uint32_t                    draft_k,
     uint32_t                    max_gen,
-    bool                        print_stream
+    bool                        print_stream,
+    EffortLevel                 effort         = EffortLevel::High,
+    int32_t                     think_open_id  = -1,
+    int32_t                     think_close_id = -1
 ) {
     BenchRun out{};
-    const auto prompt_ids = tokenizer.encode_chat_prompt(prompt);
+    std::string effective_prompt = prompt;
+    if (effort == EffortLevel::Low) {
+        effective_prompt = "Be concise. Keep your internal reasoning brief (under 100 words) before answering.\n\n" + prompt;
+    }
+    auto prompt_ids = tokenizer.encode_chat_prompt(effective_prompt);
+    if (effort == EffortLevel::Off && think_open_id >= 0 && think_close_id >= 0) {
+        const auto nl2 = tokenizer.encode("\n\n");
+        prompt_ids.push_back(think_open_id);
+        prompt_ids.insert(prompt_ids.end(), nl2.begin(), nl2.end());
+        prompt_ids.push_back(think_close_id);
+        prompt_ids.insert(prompt_ids.end(), nl2.begin(), nl2.end());
+    }
 
     uint32_t pos        = 0;
     double   prefill_ms = 0.0;
@@ -385,8 +410,9 @@ BenchRun run_generation(
     if (print_stream && gen_count > 0) {
         if (draft_k > 0 && model.mtp_available()) {
             const double hot_l023 = out.hot_hit_pct * (40.0 / 24.0);
-            std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot_L0_23=%.1f%% | uniq_exp=%.1f/layer]\n",
-                        gen_count, gen_ms, out.tok_s, out.accept_rate, out.avg_emitted, out.avg_draft_k, hot_l023, out.avg_uniq_exps);
+            std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot_L0_23=%.1f%% | uniq_exp=%.1f/layer | effort=%s%s]\n",
+                        gen_count, gen_ms, out.tok_s, out.accept_rate, out.avg_emitted, out.avg_draft_k, hot_l023, out.avg_uniq_exps,
+                        effort_name(effort), model.turbo_tail_skip() ? " | TURBO" : "");
         } else {
             std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s]\n", gen_count, gen_ms, out.tok_s);
         }
@@ -546,6 +572,16 @@ int main(int argc, char** argv) {
         qwen4::GgufTokenizer tokenizer;
         tokenizer.load(loader.primary_gguf_ctx());
 
+        int32_t think_open_id  = -1;
+        int32_t think_close_id = -1;
+        {
+            const auto to = tokenizer.encode("<think>");
+            const auto tc = tokenizer.encode("</think>");
+            if (to.size() == 1u) think_open_id  = to[0];
+            if (tc.size() == 1u) think_close_id = tc[0];
+            std::printf("[Tokenizer] Reasoning tags: <think>=%d | </think>=%d\n", think_open_id, think_close_id);
+        }
+
         qwen4::PhysicalCorePool pool(8);
         qwen4::ModelConfig mcfg{};
         mcfg.hot_cache_vram_bytes     = 0;
@@ -558,7 +594,7 @@ int main(int argc, char** argv) {
 
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
-            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(512u, 840u);
+            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(480u, 880u);
             if (loaded_hot > 0u) {
                 const float hot_err = model.self_test_static_hot_expert();
                 std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -671,10 +707,10 @@ int main(int argc, char** argv) {
                             std::printf("  [Pool] Selected spin_wait_us=%u (%.2f tok/s vs %.2f tok/s)\n",
                                         best_spin_us, std::max(ra.tok_s, ra600.tok_s), std::min(ra.tok_s, ra600.tok_s));
 
-                            // Phase B: Top-Rank ASCII DraftVocab A/B (98K vs 48K vs 32K)
+                            // Phase C: Top-Rank ASCII DraftVocab A/B (98K baseline vs 32K / 24K / 16K)
                             struct DraftCand { const char* label; uint32_t cap; double tok_s; double draft_ms; };
                             DraftCand d_best{"98K-ASCII", 0u, ra_best_spin.tok_s, ra_best_spin.avg_draft_ms};
-                            for (const auto& cand : std::array<std::pair<const char*, uint32_t>, 2>{{{"48K-ASCII", 49152u}, {"32K-ASCII", 32768u}}}) {
+                            for (const auto& cand : std::array<std::pair<const char*, uint32_t>, 3>{{{"32K-ASCII", 32768u}, {"24K-ASCII", 24576u}, {"16K-ASCII", 16384u}}}) {
                                 model.init_draft_vocab(build_ranked_ascii_draft_vocab(tokenizer, model.config().vocab_size, cand.second));
                                 const auto rd = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
                                 std::printf("  [DraftVocab %s] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | draft=%.1fms verify=%.1fms cpu=%.1fms\n",
@@ -693,14 +729,14 @@ int main(int argc, char** argv) {
                                         d_best.label, d_best.tok_s, d_best.draft_ms);
                             best_s = std::max(best_s, d_best.tok_s);
 
-                            // Phase B: Adaptive-K Confidence Threshold Quick A/B
+                            // Phase C: Tighter Adaptive-K Confidence Threshold Quick A/B
                             struct AkCand { const char* label; float k2; float k3; float cum; };
                             const AkCand ak_cands[3] = {
+                                {"tighter", 0.72f, 0.85f, 0.60f},
                                 {"tight",   0.65f, 0.80f, 0.55f},
                                 {"default", 0.55f, 0.72f, 0.45f},
-                                {"loose",   0.45f, 0.65f, 0.35f},
                             };
-                            AkCand best_ak = ak_cands[1];
+                            AkCand best_ak = ak_cands[2];
                             double best_ak_toks = 0.0;
                             for (const auto& ak : ak_cands) {
                                 sc.k2_conf_thresh  = ak.k2;
@@ -730,9 +766,19 @@ int main(int argc, char** argv) {
                                         ras.avg_draft_ms, ras.avg_verify_ms,
                                         ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
 
+                            // Phase C: Opt-in Turbo TailSkip-M1 benchmark (immediately restored to lossless false)
+                            model.set_turbo_tail_skip(true);
+                            const auto rt = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                            model.set_turbo_tail_skip(false);
+                            const double t_other = rt.avg_verify_ms - (rt.avg_stage_ms + rt.avg_cpu_moe_ms + rt.avg_lm_sync_ms + rt.avg_mtp_ref_ms);
+                            std::printf("  [Turbo TailSkip-M1] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                        rt.tok_s, rt.accept_rate, rt.avg_emitted, rt.avg_draft_k, rt.suffix_pct, rt.avg_uniq_exps,
+                                        rt.avg_draft_ms, rt.avg_verify_ms,
+                                        rt.avg_stage_ms, rt.avg_cpu_moe_ms, rt.avg_lm_sync_ms, rt.avg_mtp_ref_ms, t_other);
+
                             if (model.static_hot_expert_count() == 0u) {
                                 model.save_hot_freq_file(hot_freq_path);
-                                const uint32_t built = model.build_static_iq3s_hot_cache(512u, 840u);
+                                const uint32_t built = model.build_static_iq3s_hot_cache(480u, 880u);
                                 if (built > 0u) {
                                     const float hot_err = model.self_test_static_hot_expert();
                                     std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -791,9 +837,10 @@ int main(int argc, char** argv) {
                             best_k = 3; // Interactive chat uses Adaptive K<=3 + Suffix Matcher
                         }
                                                                             
-            std::printf("\n[Engine] Interactive chat ready using Adapt+Suf K<=%u (%.2f tok/s peak, spin=%uus)\n",
+            std::printf("\n[Engine] Interactive chat ready using Adapt+Suf K<=%u (%.2f tok/s peak, spin=%uus) | type /help for commands\n",
                         best_k, best_s, model.pool_spin_us());
 
+            EffortLevel cur_effort = EffortLevel::High;
             qwen4::SamplerParams chat_sampler{};
             chat_sampler.temperature = 0.6f;
             chat_sampler.top_k       = 20;
@@ -805,15 +852,40 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 if (!std::getline(std::cin, line) || line == "exit" || line == "quit") break;
                 if (line.empty()) continue;
+                if (line == "/help") {
+                    std::printf("[Commands] /effort off|low|high | /turbo (toggle cold rank-7 m=1 tail-skip) | /savehot | exit | quit\n");
+                    continue;
+                }
+                if (line == "/effort off") {
+                    cur_effort = EffortLevel::Off;
+                    std::printf("[Effort] Set to OFF (pre-closes <think>\\n\\n</think>\\n\\n)\n");
+                    continue;
+                }
+                if (line == "/effort low") {
+                    cur_effort = EffortLevel::Low;
+                    std::printf("[Effort] Set to LOW (concise reasoning hint)\n");
+                    continue;
+                }
+                if (line == "/effort high") {
+                    cur_effort = EffortLevel::High;
+                    std::printf("[Effort] Set to HIGH (full reasoning)\n");
+                    continue;
+                }
+                if (line == "/turbo") {
+                    model.set_turbo_tail_skip(!model.turbo_tail_skip());
+                    std::printf("[Turbo] Cold rank-7 m=1 tail-skip: %s\n", model.turbo_tail_skip() ? "ON" : "OFF");
+                    continue;
+                }
                 if (line == "/savehot") {
                     const bool ok = model.save_hot_freq_file(hot_freq_path);
                     std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
                     if (ok) {
-                        model.build_static_iq3s_hot_cache(512u, 840u);
+                        model.build_static_iq3s_hot_cache(480u, 880u);
                     }
                     continue;
                 }
-                run_generation(model, tokenizer, line, chat_sampler, best_k, 1024, true);
+                run_generation(model, tokenizer, line, chat_sampler, best_k, 1024, true,
+                               cur_effort, think_open_id, think_close_id);
             }
         }
         return 0;

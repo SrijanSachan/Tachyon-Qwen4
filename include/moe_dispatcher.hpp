@@ -148,6 +148,8 @@ public:
     [[nodiscard]] const MappedStagingBuffer& staging() const noexcept { return staging_; }
     void set_pool_spin_us(uint32_t us) noexcept { pool_.set_spin_wait_us(us); }
     [[nodiscard]] uint32_t pool_spin_us() const noexcept { return pool_.spin_wait_us(); }
+    void set_turbo_tail_skip(bool enable) noexcept { turbo_tail_skip_ = enable; }
+    [[nodiscard]] bool turbo_tail_skip() const noexcept { return turbo_tail_skip_; }
 
     // Runs one MoE layer with overlapped GPU (shared + hot experts) and 8-core AVX2 CPU (cold DDR5 experts).
     // Fuses: d_residual_inout += d_gpu_moe_out + cpu_partial_out.
@@ -196,7 +198,8 @@ private:
     PhysicalCorePool&   pool_;
     uint32_t            hidden_dim_ = 0;
     uint32_t            ffn_dim_    = 0;
-    uint32_t            top_k_      = 0;
+    uint32_t            top_k_           = 0;
+    bool                turbo_tail_skip_ = false;
 
     MappedStagingBuffer staging_;
     HotExpertCache      hot_cache_;

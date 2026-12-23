@@ -840,6 +840,8 @@ bool Qwen4Model::save_hot_freq_file(const std::string& path) const {
 
 uint32_t Qwen4Model::build_static_iq3s_hot_cache(uint32_t max_budget_mib, uint32_t min_free_vram_mib) {
     clear_static_hot_cache();
+    destroy_cuda_graphs();
+    check_cuda_m(cudaStreamSynchronize(stream_), "sync before HotCache cudaMemGetInfo");
     if (cfg_.num_layers < kHotLayerLimit || cfg_.num_experts != 256u) {
         return 0u;
     }

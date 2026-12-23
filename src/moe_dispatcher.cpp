@@ -948,11 +948,45 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch(
     ExpertTask tasks[64];
     uint32_t   num_tasks = 0;
 
+    // Opt-in Phase C /turbo: skip each token's single lowest-weight cold m=1 tail expert
+    bool skip_mask[64]{};
+    const bool do_tail_skip = turbo_tail_skip_ && (total_evals <= 64u);
+    if (do_tail_skip) {
+        uint8_t mult[256]{};
+        for (uint32_t ev = 0; ev < total_evals; ++ev) {
+            const int32_t eid = indices_batch[ev];
+            if (eid >= 0 && eid < 256) {
+                ++mult[eid];
+            }
+        }
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            uint32_t active_cnt = 0u;
+            uint32_t min_ev     = 0u;
+            int32_t  min_eid    = -1;
+            float    min_wt     = 1.0e30f;
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t ev  = t * K + k;
+                const int32_t  eid = indices_batch[ev];
+                if (eid < 0 || eid >= 256) continue;
+                ++active_cnt;
+                const float wt = weights_batch[ev];
+                if (wt < min_wt) {
+                    min_wt  = wt;
+                    min_ev  = ev;
+                    min_eid = eid;
+                }
+            }
+            if (active_cnt >= 4u && min_eid >= 0 && mult[min_eid] == 1u) {
+                skip_mask[min_ev] = true;
+            }
+        }
+    }
+
     for (uint32_t t = 0; t < n_tokens; ++t) {
         for (uint32_t k = 0; k < K; ++k) {
             const uint32_t ev  = t * K + k;
             const int32_t  eid = indices_batch[ev];
-            if (eid < 0 || eid >= 256) continue;
+            if (eid < 0 || eid >= 256 || (do_tail_skip && skip_mask[ev])) continue;
 
             int16_t slot = eid_to_task[eid];
             if (slot < 0) {
@@ -1302,7 +1336,7 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch(
                     float acc = 0.0f;
                     for (uint32_t k = 0; k < K; ++k) {
                         const size_t ev = static_cast<size_t>(t) * K + k;
-                        if (indices_batch[ev] >= 0 && indices_batch[ev] < 256) {
+                        if (indices_batch[ev] >= 0 && indices_batch[ev] < 256 && !(do_tail_skip && skip_mask[ev])) {
                             const float dv = use_local_down ? local_down[ev][i] : batch_down_out_[ev * H + r];
                             acc += weights_batch[ev] * dv;
                         }
