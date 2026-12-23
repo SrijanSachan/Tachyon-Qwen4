@@ -111,13 +111,15 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
         ddr5_gbs = (static_cast<double>(total_t2_bytes) / 1e9) / best_s;
     }
 
-    // 3. Isolated single-layer ggml MoE timing gate (N=1 vs N=3) for System 2 A/B verification
-    double moe_l0_n1_us = 0.0, moe_l0_n3_us = 0.0;
-    double moe_l24_n1_us = 0.0, moe_l24_n3_us = 0.0;
+    // 3. Isolated single-layer MoE timing gate (N=1 vs N=3) + pass breakdown + 40-layer cold sweep + self-test
+    double moe_l0_n1_us = 0.0, moe_l0_n3_us = 0.0, moe_l0_p1_us = 0.0, moe_l0_p2_us = 0.0, moe_l0_err = 0.0;
+    double moe_l24_n1_us = 0.0, moe_l24_n3_us = 0.0, moe_l24_p1_us = 0.0, moe_l24_p2_us = 0.0, moe_l24_err = 0.0;
+    double cold_40l_ms = 0.0, cold_40l_p1_ms = 0.0, cold_40l_p2_ms = 0.0;
     {
         qwen4::MoEDispatcher disp(pool, 2048, 512, 8);
         std::vector<float> x(3 * 2048, 0.01f);
         std::vector<float> y(3 * 2048, 0.0f);
+        std::vector<float> y_ref(3 * 2048, 0.0f);
         int32_t idx3[24] = {
              3, 17, 42, 73, 105, 144, 199, 251,
              3, 17, 55, 73, 111, 144, 200, 251,
@@ -126,7 +128,8 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
         float wt3[24];
         for (int i = 0; i < 24; ++i) wt3[i] = 0.125f;
 
-        auto bench_layer = [&](uint32_t l, double& out_n1, double& out_n3) {
+        auto bench_layer = [&](uint32_t l, double& out_n1, double& out_n3,
+                               double& out_p1, double& out_p2, double& out_err) {
             const std::string p = "blk." + std::to_string(l) + ".";
             qwen4::LayerMoEWeights w{
                 loader.find_tensor(p + "ffn_gate_exps.weight"),
@@ -139,13 +142,63 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
             const auto a0 = std::chrono::steady_clock::now();
             for (int r = 0; r < kReps; ++r) disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 1, y.data());
             const auto a1 = std::chrono::steady_clock::now();
-            for (int r = 0; r < kReps; ++r) disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 3, y.data());
+            double p1_sum = 0.0, p2_sum = 0.0;
+            for (int r = 0; r < kReps; ++r) {
+                qwen4::PassTimings pt{};
+                disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 3, y.data(), &pt);
+                p1_sum += pt.pass1_us;
+                p2_sum += pt.pass2_us;
+            }
             const auto a2 = std::chrono::steady_clock::now();
             out_n1 = std::chrono::duration<double, std::micro>(a1 - a0).count() / kReps;
             out_n3 = std::chrono::duration<double, std::micro>(a2 - a1).count() / kReps;
+            out_p1 = p1_sum / kReps;
+            out_p2 = p2_sum / kReps;
+
+            // Correctness self-test vs token-by-token reference
+            for (uint32_t t = 0; t < 3; ++t) {
+                disp.run_cpu_experts_direct(w, x.data() + t * 2048, idx3 + t * 8, wt3 + t * 8, 8, y_ref.data() + t * 2048);
+            }
+            double max_e = 0.0;
+            for (size_t i = 0; i < y.size(); ++i) {
+                max_e = std::max(max_e, std::fabs(static_cast<double>(y[i]) - static_cast<double>(y_ref[i])));
+            }
+            out_err = max_e;
         };
-        bench_layer(0,  moe_l0_n1_us,  moe_l0_n3_us);
-        bench_layer(24, moe_l24_n1_us, moe_l24_n3_us);
+        bench_layer(0,  moe_l0_n1_us,  moe_l0_n3_us,  moe_l0_p1_us,  moe_l0_p2_us,  moe_l0_err);
+        bench_layer(24, moe_l24_n1_us, moe_l24_n3_us, moe_l24_p1_us, moe_l24_p2_us, moe_l24_err);
+
+        // 40-Layer Cold MoE Sweep (N=3, 3x avg, GPU 100% idle)
+        std::vector<qwen4::LayerMoEWeights> all_w;
+        all_w.reserve(40);
+        for (uint32_t l = 0; l < 40; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            qwen4::LayerMoEWeights w{
+                loader.find_tensor(p + "ffn_gate_exps.weight"),
+                loader.find_tensor(p + "ffn_up_exps.weight"),
+                loader.find_tensor(p + "ffn_down_exps.weight")
+            };
+            if (w.gate_exps && w.up_exps && w.down_exps) {
+                all_w.push_back(w);
+            }
+        }
+        if (!all_w.empty()) {
+            constexpr int kSweeps = 3;
+            double total_p1_us = 0.0, total_p2_us = 0.0;
+            const auto c0 = std::chrono::steady_clock::now();
+            for (int sw = 0; sw < kSweeps; ++sw) {
+                for (const auto& w : all_w) {
+                    qwen4::PassTimings pt{};
+                    disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 3, y.data(), &pt);
+                    total_p1_us += pt.pass1_us;
+                    total_p2_us += pt.pass2_us;
+                }
+            }
+            const auto c1 = std::chrono::steady_clock::now();
+            cold_40l_ms    = std::chrono::duration<double, std::milli>(c1 - c0).count() / kSweeps;
+            cold_40l_p1_ms = (total_p1_us * 1e-3) / kSweeps;
+            cold_40l_p2_ms = (total_p2_us * 1e-3) / kSweeps;
+        }
     }
 
     const double min_cpu_k2_ms = ddr5_gbs > 0.0 ? (1.046 / ddr5_gbs * 1000.0) : 0.0;
@@ -153,6 +206,7 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
     const double phys_tok_s    = (min_cpu_k2_ms + min_gpu_k2_ms) > 0.0
                                      ? (2.69 * 1000.0 / (min_cpu_k2_ms + min_gpu_k2_ms))
                                      : 0.0;
+    const double proj_40l_ms   = (24.0 * moe_l0_n3_us + 16.0 * moe_l24_n3_us) * 1e-3;
 
     std::printf("\n=== System 0 Hardware Roofline Probe ===\n");
     std::printf("  RTX 4050 VRAM Read BW (output.weight)  : %.1f GB/s  -> 2.39 GB backbone floor = %.1f ms\n",
@@ -161,10 +215,15 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
                 ddr5_gbs, min_cpu_k2_ms);
     std::printf("  K=2 Theoretical Bandwidth Ceiling      : %.1f tok/s (at 2.69 tok/rnd, 0 overhead)\n",
                 phys_tok_s);
-    std::printf("  Isolated MoE Gate (ggml) blk.0  iq3_s  : N=1 %.0f us | N=3 (15 uniq) %.0f us\n",
-                moe_l0_n1_us, moe_l0_n3_us);
-    std::printf("  Isolated MoE Gate (ggml) blk.24 iq4_xs : N=1 %.0f us | N=3 (15 uniq) %.0f us\n",
-                moe_l24_n1_us, moe_l24_n3_us);
+    std::printf("  Isolated MoE Gate (AVX2) blk.0  iq3_s  : N=1 %.0f us | N=3 %.0f us (P1=%.0f us P2=%.0f us)\n",
+                moe_l0_n1_us, moe_l0_n3_us, moe_l0_p1_us, moe_l0_p2_us);
+    std::printf("  Isolated MoE Gate (AVX2) blk.24 iq4_xs : N=1 %.0f us | N=3 %.0f us (P1=%.0f us P2=%.0f us)\n",
+                moe_l24_n1_us, moe_l24_n3_us, moe_l24_p1_us, moe_l24_p2_us);
+    std::printf("  Projected 40-Layer MoE (24xL0+16xL24)  : %.1f ms\n", proj_40l_ms);
+    std::printf("  40-Layer Cold MoE Sweep (N=3, 3x avg)  : %.1f ms (P1=%.1f ms P2=%.1f ms)\n",
+                cold_40l_ms, cold_40l_p1_ms, cold_40l_p2_ms);
+    std::printf("  [SelfTest] CPU AVX2 Batch MoE N=3      : blk.0 max_err=%.2e | blk.24 max_err=%.2e\n",
+                moe_l0_err, moe_l24_err);
 }
 
 BenchRun run_generation(
@@ -296,6 +355,69 @@ BenchRun run_generation(
     return out;
 }
 
+std::vector<int32_t> build_ascii_draft_vocab(
+    const qwen4::GgufTokenizer& tok, uint32_t vocab_size, uint32_t base_limit
+) {
+    constexpr uint32_t kSpecialStart = 248000u;
+    std::vector<int32_t> ids;
+    ids.reserve(base_limit + (vocab_size > kSpecialStart ? (vocab_size - kSpecialStart) : 0u));
+    std::vector<uint8_t> used(vocab_size, 0u);
+
+    auto add_id = [&](uint32_t id) {
+        if (id < vocab_size && !used[id]) {
+            used[id] = 1u;
+            ids.push_back(static_cast<int32_t>(id));
+        }
+    };
+
+    // 1. Always keep first 2048 byte/common BPE tokens
+    const uint32_t low_end = std::min<uint32_t>(2048u, vocab_size);
+    for (uint32_t id = 0u; id < low_end && ids.size() < base_limit; ++id) {
+        add_id(id);
+    }
+
+    // 2. Prioritize pure printable ASCII / whitespace tokens across the entire 248K vocab
+    uint32_t ascii_added = 0u;
+    const uint32_t scan_end = std::min<uint32_t>(kSpecialStart, vocab_size);
+    for (uint32_t id = low_end; id < scan_end && ids.size() < base_limit; ++id) {
+        const std::string s = tok.decode_token(static_cast<int32_t>(id));
+        if (s.empty()) continue;
+        bool is_ascii = true;
+        for (unsigned char c : s) {
+            if (!((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t')) {
+                is_ascii = false;
+                break;
+            }
+        }
+        if (is_ascii) {
+            add_id(id);
+            ++ascii_added;
+        }
+    }
+
+    // 3. Fill any remaining base_limit slots with lowest-ID BPE tokens
+    for (uint32_t id = low_end; id < scan_end && ids.size() < base_limit; ++id) {
+        add_id(id);
+    }
+
+    // 4. Always include special control tokens [248000 .. vocab_size - 1]
+    for (uint32_t id = kSpecialStart; id < vocab_size; ++id) {
+        add_id(id);
+    }
+
+    // Strictly ascending order for GDDR6 row-buffer / L2 locality
+    std::sort(ids.begin(), ids.end());
+    uint32_t max_ascii_id = 0u;
+    for (int32_t id : ids) {
+        if (id >= 0 && static_cast<uint32_t>(id) < kSpecialStart) {
+            max_ascii_id = std::max(max_ascii_id, static_cast<uint32_t>(id));
+        }
+    }
+    std::printf("[DraftVocab] Indexed base=%zu (%u ASCII BPE + specials, max_ascii_id=%u) + 512 dynamic ctx slots\n",
+                ids.size(), ascii_added, max_ascii_id);
+    return ids;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -330,6 +452,9 @@ int main(int argc, char** argv) {
         mcfg.hot_promote_thresh       = 0;
         mcfg.max_promotions_per_token = 0;
         qwen4::Qwen4Model model(loader, pool, mcfg);
+        if (model.mtp_available()) {
+            model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 98304u));
+        }
 
         size_t vram_free = 0, vram_total = 0;
         cudaMemGetInfo(&vram_free, &vram_total);

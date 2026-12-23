@@ -121,6 +121,11 @@ struct BatchMoEStats {
     uint32_t unique_experts_eval = 0;
 };
 
+struct PassTimings {
+    double pass1_us = 0.0; // Gate + Up + SwiGLU + Q8_K quantize (incl. barrier)
+    double pass2_us = 0.0; // Down projection + deterministic router-order reduction
+};
+
 // Callback invoked on CUDA stream for GPU-resident shared expert + any VRAM hot-expert hits.
 // Must write its combined output into d_gpu_moe_out (hidden_dim floats).
 using GpuMoECallback = std::function<void(
@@ -173,7 +178,8 @@ public:
         const int32_t*         indices_batch,     // [n_tokens * top_k]
         const float*           weights_batch,     // [n_tokens * top_k]
         uint32_t               n_tokens,
-        float*                 out_accum_batch    // [n_tokens * hidden_dim]
+        float*                 out_accum_batch,   // [n_tokens * hidden_dim]
+        PassTimings*           out_timings = nullptr
     );
 
 private:

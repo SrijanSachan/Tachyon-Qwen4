@@ -400,4 +400,16 @@ void gpu_deltanet_recurrence_batch(
     cudaStream_t stream
 );
 
+// Phase 1C: In-place indexed Q6_K matvec for compact draft vocab + dynamic context rows
+void gpu_matvec_q6_K_indexed_rows(
+    const void*    d_weight_q6_K,
+    size_t         row_stride_bytes,
+    const int32_t* d_row_ids,
+    const float*   d_x,
+    float*         d_y,
+    uint32_t       in_dim,
+    uint32_t       n_rows,
+    cudaStream_t   stream
+);
+
 } // namespace qwen4

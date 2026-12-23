@@ -637,6 +637,90 @@ __global__ void deltanet_recurrence_batch_kernel(
     }
 }
 
+struct BlockQ6KDev {
+    uint8_t  ql[128];
+    uint8_t  qh[64];
+    int8_t   scales[16];
+    uint16_t d;
+};
+static_assert(sizeof(BlockQ6KDev) == 210, "BlockQ6KDev must be 210 bytes");
+
+// 4 warps/block (128 threads), 1 warp per shortlisted vocab row.
+// Coalesced 32-byte ql/qh reads and 128-byte L1-cached activation reads.
+// Unused dynamic context slots (row_id < 0) emit -1e30f with zero weight traffic.
+__global__ void matvec_q6_K_indexed_rows_kernel(
+    const uint8_t* __restrict__ d_weight,
+    size_t                      row_stride_bytes,
+    const int32_t* __restrict__ d_row_ids,
+    const float*   __restrict__ d_x,
+    float*         __restrict__ d_y,
+    uint32_t                    in_dim,
+    uint32_t                    n_rows
+) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t out_idx = blockIdx.x * 4u + warp_id;
+    if (out_idx >= n_rows) {
+        return;
+    }
+
+    const int32_t row_id = __ldg(d_row_ids + out_idx);
+    if (row_id < 0) {
+        if (lane == 0u) {
+            d_y[out_idx] = -1.0e30f;
+        }
+        return;
+    }
+
+    const uint8_t* row_ptr  = d_weight + static_cast<size_t>(row_id) * row_stride_bytes;
+    const uint32_t n_blocks = in_dim >> 8;
+    const uint32_t is       = lane >> 4;
+    float          sum      = 0.0f;
+
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        const auto*  blk = reinterpret_cast<const BlockQ6KDev*>(row_ptr + static_cast<size_t>(b) * sizeof(BlockQ6KDev));
+        const float  d   = __half2float(*reinterpret_cast<const __half*>(&blk->d));
+        const float* xb  = d_x + static_cast<size_t>(b) * 256u;
+
+        float blk_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t half_idx = 0u; half_idx < 2u; ++half_idx) {
+            const uint8_t* ql = blk->ql     + half_idx * 64u;
+            const uint8_t* qh = blk->qh     + half_idx * 32u;
+            const int8_t*  sc = blk->scales + half_idx * 8u;
+            const float*   xn = xb          + half_idx * 128u;
+
+            const uint8_t ql0 = __ldg(ql + lane);
+            const uint8_t ql1 = __ldg(ql + lane + 32u);
+            const uint8_t qh0 = __ldg(qh + lane);
+
+            const int q1 = static_cast<int>((ql0 & 0x0Fu) | ((qh0 & 0x03u) << 4)) - 32;
+            const int q2 = static_cast<int>((ql1 & 0x0Fu) | (((qh0 >> 2) & 0x03u) << 4)) - 32;
+            const int q3 = static_cast<int>((ql0 >> 4)    | (((qh0 >> 4) & 0x03u) << 4)) - 32;
+            const int q4 = static_cast<int>((ql1 >> 4)    | (((qh0 >> 6) & 0x03u) << 4)) - 32;
+
+            const float s0 = static_cast<float>(__ldg(sc + is + 0u));
+            const float s2 = static_cast<float>(__ldg(sc + is + 2u));
+            const float s4 = static_cast<float>(__ldg(sc + is + 4u));
+            const float s6 = static_cast<float>(__ldg(sc + is + 6u));
+
+            blk_sum = fmaf(s0 * static_cast<float>(q1), xn[lane],        blk_sum);
+            blk_sum = fmaf(s2 * static_cast<float>(q2), xn[lane + 32u],  blk_sum);
+            blk_sum = fmaf(s4 * static_cast<float>(q3), xn[lane + 64u],  blk_sum);
+            blk_sum = fmaf(s6 * static_cast<float>(q4), xn[lane + 96u],  blk_sum);
+        }
+        sum = fmaf(d, blk_sum, sum);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+    }
+    if (lane == 0u) {
+        d_y[out_idx] = sum;
+    }
+}
+
 } // namespace
 
 void launch_stage_moe_inputs(
@@ -839,6 +923,30 @@ void gpu_deltanet_recurrence_batch(
         d_ssm_a_32, d_ssm_dt_bias_32, d_ssm_norm_128,
         d_ssm_state, d_out_batch, d_snap0_ssm, d_snap1_ssm, d_snap2_ssm,
         batch_n, eps, tiled_qk, use_sigmoid_gate, swap_ba
+    );
+}
+
+void gpu_matvec_q6_K_indexed_rows(
+    const void*    d_weight_q6_K,
+    size_t         row_stride_bytes,
+    const int32_t* d_row_ids,
+    const float*   d_x,
+    float*         d_y,
+    uint32_t       in_dim,
+    uint32_t       n_rows,
+    cudaStream_t   stream
+) {
+    if (n_rows == 0u) return;
+    constexpr uint32_t kWarpsPerBlock = 4u;
+    const uint32_t     grid           = (n_rows + kWarpsPerBlock - 1u) / kWarpsPerBlock;
+    matvec_q6_K_indexed_rows_kernel<<<grid, kWarpsPerBlock * 32u, 0, stream>>>(
+        static_cast<const uint8_t*>(d_weight_q6_K),
+        row_stride_bytes,
+        d_row_ids,
+        d_x,
+        d_y,
+        in_dim,
+        n_rows
     );
 }
 

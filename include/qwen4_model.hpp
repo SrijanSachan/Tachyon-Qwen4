@@ -121,6 +121,7 @@ public:
     void reset_state();
     void set_arch_flags(const ArchFlags& flags);
     void set_spec_config(const SpecConfig& scfg) noexcept { spec_cfg_ = scfg; }
+    void init_draft_vocab(const std::vector<int32_t>& base_ids);
     [[nodiscard]] const SpecConfig& spec_config() const noexcept { return spec_cfg_; }
 
     ForwardStats forward_token(int32_t token_id, uint32_t pos, const SamplerParams& sampler = SamplerParams{});
@@ -245,6 +246,7 @@ private:
     };
 
     void destroy_cuda_graphs() noexcept;
+    void register_draft_context_token(int32_t token_id);
 
     const TensorDescriptor* require_tensor(const TierLoader& loader, const std::string& name);
     std::array<uint64_t, 16> compute_ple_ngram_rows(int32_t token_id);
@@ -427,6 +429,14 @@ private:
 
     SpecConfig      spec_cfg_{};
     SuffixMatcher   suffix_matcher_{};
+
+    static constexpr uint32_t kDraftContextSlots = 512u;
+    uint32_t                  draft_base_count_  = 0u;
+    uint32_t                  draft_ctx_cursor_  = 0u;
+    bool                      draft_ctx_dirty_   = false;
+    std::vector<int32_t>      h_draft_vocab_ids_;
+    std::vector<uint8_t>      draft_vocab_in_set_;
+    int32_t*                  d_draft_vocab_ids_ = nullptr;
 };
 
 } // namespace qwen4

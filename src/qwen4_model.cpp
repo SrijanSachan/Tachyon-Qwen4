@@ -401,6 +401,7 @@ Qwen4Model::~Qwen4Model() {
     free_dev(d_topk_wt_);      free_dev(d_shexp_gate_s_);free_dev(d_ffn_gate_);
     free_dev(d_ffn_up_);       free_dev(d_gpu_moe_out_); free_dev(d_logits_);
     free_dev(d_next_token_);
+    free_dev(d_draft_vocab_ids_);
 
     if (batch_stage_event_) { cudaEventDestroy(batch_stage_event_); batch_stage_event_ = nullptr; }
     if (stream_)            { cudaStreamDestroy(stream_);           stream_ = nullptr; }
@@ -422,6 +423,17 @@ void Qwen4Model::reset_state() {
     }
     check_cuda_m(cudaStreamSynchronize(stream_), "sync reset_state");
     suffix_matcher_.reset();
+    if (!h_draft_vocab_ids_.empty() && draft_base_count_ < h_draft_vocab_ids_.size()) {
+        for (uint32_t i = 0; i < kDraftContextSlots; ++i) {
+            const int32_t old_id = h_draft_vocab_ids_[draft_base_count_ + i];
+            if (old_id >= 0 && static_cast<uint32_t>(old_id) < draft_vocab_in_set_.size()) {
+                draft_vocab_in_set_[static_cast<size_t>(old_id)] = 0u;
+            }
+            h_draft_vocab_ids_[draft_base_count_ + i] = -1;
+        }
+        draft_ctx_cursor_ = 0u;
+        draft_ctx_dirty_  = true;
+    }
 }
 
 void Qwen4Model::set_arch_flags(const ArchFlags& flags) {
@@ -786,6 +798,61 @@ ForwardStats Qwen4Model::forward_token(int32_t token_id, uint32_t pos, const Sam
 // Phase 4B: Layer-40 MTP Forward Pass (100% GPU-Resident, Zero CPU Sync)
 // ============================================================================
 
+void Qwen4Model::init_draft_vocab(const std::vector<int32_t>& base_ids) {
+    if (mtp_graph_post_draft_short_) {
+        cudaGraphExecDestroy(mtp_graph_post_draft_short_);
+        mtp_graph_post_draft_short_ = nullptr;
+    }
+    free_dev(d_draft_vocab_ids_);
+    h_draft_vocab_ids_.clear();
+    draft_vocab_in_set_.assign(cfg_.vocab_size, 0u);
+    draft_base_count_ = 0u;
+    draft_ctx_cursor_ = 0u;
+    draft_ctx_dirty_  = false;
+
+    if (base_ids.empty()) {
+        return;
+    }
+
+    h_draft_vocab_ids_.reserve(base_ids.size() + kDraftContextSlots);
+    for (int32_t id : base_ids) {
+        if (id >= 0 && static_cast<uint32_t>(id) < cfg_.vocab_size && !draft_vocab_in_set_[static_cast<size_t>(id)]) {
+            draft_vocab_in_set_[static_cast<size_t>(id)] = 1u;
+            h_draft_vocab_ids_.push_back(id);
+        }
+    }
+    draft_base_count_ = static_cast<uint32_t>(h_draft_vocab_ids_.size());
+    h_draft_vocab_ids_.resize(static_cast<size_t>(draft_base_count_) + kDraftContextSlots, -1);
+
+    alloc_dev(d_draft_vocab_ids_, h_draft_vocab_ids_.size(), "d_draft_vocab_ids");
+    check_cuda_m(
+        cudaMemcpyAsync(d_draft_vocab_ids_, h_draft_vocab_ids_.data(),
+                        h_draft_vocab_ids_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
+        "H2D init d_draft_vocab_ids"
+    );
+    check_cuda_m(cudaStreamSynchronize(stream_), "sync init d_draft_vocab_ids");
+}
+
+void Qwen4Model::register_draft_context_token(int32_t token_id) {
+    if (!d_draft_vocab_ids_ || token_id < 0 || static_cast<uint32_t>(token_id) >= draft_vocab_in_set_.size()) {
+        return;
+    }
+    if (draft_vocab_in_set_[static_cast<size_t>(token_id)] != 0u) {
+        return; // Already in base tier (1) or active context ring (2)
+    }
+
+    const size_t  slot   = static_cast<size_t>(draft_base_count_) + draft_ctx_cursor_;
+    const int32_t old_id = h_draft_vocab_ids_[slot];
+    if (old_id >= 0 && static_cast<uint32_t>(old_id) < draft_vocab_in_set_.size()) {
+        draft_vocab_in_set_[static_cast<size_t>(old_id)] = 0u;
+    }
+
+    h_draft_vocab_ids_[slot]                         = token_id;
+    draft_vocab_in_set_[static_cast<size_t>(token_id)] = 2u;
+    draft_ctx_cursor_                                = (draft_ctx_cursor_ + 1u) % kDraftContextSlots;
+    draft_ctx_dirty_                                 = true;
+}
+
 int32_t Qwen4Model::mtp_forward_step(
     const float*             d_prev_H_8192,
     int32_t                  next_token_id,
@@ -876,16 +943,22 @@ int32_t Qwen4Model::mtp_forward_step(
         return 0;
     }
 
-    // 4B. Draft path with Zero-VRAM Split-Slice Shortlist LM Head (25+ launches -> 1 CUDA Graph launch)
-    constexpr uint32_t kSpecialTailStart = 248000u;
-    const uint32_t     n_head            = spec_cfg_.shortlist_vocab;
-    const bool         use_shortlist     = (n_head > 0 && n_head < kSpecialTailStart && kSpecialTailStart < cfg_.vocab_size);
-    const uint32_t     n_tail            = use_shortlist ? (cfg_.vocab_size - kSpecialTailStart) : 0u;
-    const uint32_t     vocab_eval        = use_shortlist ? (n_head + n_tail) : cfg_.vocab_size;
+    // 4B. Draft path: In-Place Indexed Q6_K Shortlist (base + 512 dynamic ctx) or Full Vocab
+    const bool     use_indexed = (spec_cfg_.shortlist_vocab > 0u && d_draft_vocab_ids_ != nullptr && output_weight_->dtype == GGML_TYPE_Q6_K);
+    const uint32_t vocab_eval  = use_indexed ? static_cast<uint32_t>(h_draft_vocab_ids_.size()) : cfg_.vocab_size;
 
-    if (use_shortlist && mtp_graph_post_draft_short_ && mtp_graph_short_n_ != n_head) {
-        cudaGraphExecDestroy(mtp_graph_post_draft_short_);
-        mtp_graph_post_draft_short_ = nullptr;
+    // Async 2 KB upload of dynamic context ring whenever a new out-of-base token was seen
+    if (use_indexed && draft_ctx_dirty_) {
+        check_cuda_m(
+            cudaMemcpyAsync(
+                d_draft_vocab_ids_ + draft_base_count_,
+                h_draft_vocab_ids_.data() + draft_base_count_,
+                kDraftContextSlots * sizeof(int32_t),
+                cudaMemcpyHostToDevice, stream_
+            ),
+            "H2D update draft ctx vocab"
+        );
+        draft_ctx_dirty_ = false;
     }
 
     auto emit_post_and_lm = [&]() {
@@ -897,30 +970,31 @@ int32_t Qwen4Model::mtp_forward_step(
         gpu_matvec(mtp_.nextn_hc_head_up->data, mtp_.nextn_hc_head_up->dtype, d_hc_down_260_, d_hc_up_4x_, 256, hc_dim, 1.0f, false, stream_);
         gpu_hc_gated_mix(d_hc_norm_, d_hc_up_4x_, d_branch_in_, H, af.hc_mix_scale, stream_);
 
-        if (use_shortlist) {
+        if (use_indexed) {
             const size_t row_bytes = output_weight_->nb[1] ? output_weight_->nb[1] : ggml_row_size(output_weight_->dtype, H);
-            const auto*  base_ptr  = static_cast<const uint8_t*>(output_weight_->data);
-            gpu_matvec(base_ptr, output_weight_->dtype, d_branch_in_, d_logits_, H, n_head, 1.0f, false, stream_);
-            gpu_matvec(base_ptr + static_cast<size_t>(kSpecialTailStart) * row_bytes,
-                       output_weight_->dtype, d_branch_in_, d_logits_ + n_head, H, n_tail, 1.0f, false, stream_);
+            gpu_matvec_q6_K_indexed_rows(
+                output_weight_->data, row_bytes, d_draft_vocab_ids_,
+                d_branch_in_, d_logits_, H, vocab_eval, stream_
+            );
         } else {
             gpu_matvec(output_weight_->data, output_weight_->dtype, d_branch_in_, d_logits_, H, cfg_.vocab_size, 1.0f, false, stream_);
         }
     };
 
-    if (use_shortlist) {
-        mtp_graph_short_n_ = n_head;
+    if (use_indexed) {
         capture_or_launch(mtp_graph_post_draft_short_, stream_, emit_post_and_lm);
     } else {
         capture_or_launch(mtp_graph_post_draft_full_, stream_, emit_post_and_lm);
     }
 
     auto remap_id = [&](int32_t raw_id) -> int32_t {
-        if (!use_shortlist || raw_id < static_cast<int32_t>(n_head)) return raw_id;
-        return static_cast<int32_t>(kSpecialTailStart) + (raw_id - static_cast<int32_t>(n_head));
+        if (!use_indexed) return raw_id;
+        if (raw_id < 0 || static_cast<size_t>(raw_id) >= h_draft_vocab_ids_.size()) return 0;
+        const int32_t mapped = h_draft_vocab_ids_[static_cast<size_t>(raw_id)];
+        return (mapped >= 0) ? mapped : 0;
     };
 
-    // 5. Token selection + True Raw T=1.0 Confidence (never inflated by T < 1.0 sharpening)
+    // 5. Token selection + True Raw T=1.0 Confidence
     if (sampler.temperature <= 0.0f && !out_dist) {
         if (out_top1_conf) {
             constexpr uint32_t kConfK = 16u;
@@ -951,13 +1025,12 @@ int32_t Qwen4Model::mtp_forward_step(
     }
 
     auto dist = sample_dist_from_device_logits_n(d_logits_, vocab_eval, sampler);
-    if (use_shortlist) {
+    if (use_indexed) {
         for (auto& sp : dist) sp.token = remap_id(sp.token);
     }
     const int32_t tok = sample_from_sparse(dist);
     if (out_top1_conf) {
         if (sampler.top_k >= 1 && sampler.top_k <= kMaxGpuTopK) {
-            // Compute sampled token's true unsharpened (T=1.0) prob over GPU Top-K logits
             const uint32_t tk    = std::min<uint32_t>(sampler.top_k, vocab_eval);
             const float    max_l = h_topk_out_vals_[0];
             float          sum_e = 0.0f;
@@ -1426,6 +1499,7 @@ int32_t Qwen4Model::prefill_with_mtp(
     }
 
     suffix_matcher_.ingest_batch(prompt_ids.data(), prompt_ids.size());
+    for (int32_t tid : prompt_ids) register_draft_context_token(tid);
 
     const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
@@ -1486,6 +1560,7 @@ int32_t Qwen4Model::prefill_with_mtp(
         *out_prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
     suffix_matcher_.ingest(next_tok);
+    register_draft_context_token(next_tok);
     return next_tok;
 }
 
@@ -1500,6 +1575,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         const auto st = forward_token(cur_token, pos_inout++, sampler);
         res.emitted_tokens.push_back(st.next_token_id);
         suffix_matcher_.ingest(st.next_token_id);
+        register_draft_context_token(st.next_token_id);
         res.total_ms = st.elapsed_ms;
         return res;
     }
@@ -1697,6 +1773,9 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     );
 
     suffix_matcher_.ingest_batch(res.emitted_tokens.data(), res.emitted_tokens.size());
+    for (int32_t tok : res.emitted_tokens) {
+        register_draft_context_token(tok);
+    }
     pos_inout = start_pos + accepted + 1;
 
     const auto t_end = std::chrono::steady_clock::now();
