@@ -1,48 +1,52 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace qwen4 {
 
-// Zero-cost online N-gram suffix matcher (4-gram preferred, 3-gram fallback).
-// Proposes up to max_k continuation tokens in < 1 us whenever the trailing
-// context repeats an earlier span in the prompt or generated history
-// (code edits, boilerplate, or <think>-to-answer echoes).
+// Phase B: Zero-allocation longest-match backward-extending suffix matcher
+// with 8-entry circular hash rings and SFX_MIN confidence gating.
 class SuffixMatcher {
 public:
-    static constexpr size_t kTableBits = 16;
-    static constexpr size_t kTableSize = size_t(1) << kTableBits;
-    static constexpr size_t kTableMask = kTableSize - 1;
+    static constexpr size_t   kTableSize = 32768u;
+    static constexpr size_t   kTableMask = kTableSize - 1u;
+    static constexpr uint32_t kRingCap   = 8u;
+    static constexpr uint32_t kMaxCheck  = 32u;
 
-    SuffixMatcher() {
-        history_.reserve(8192);
-        reset();
+    struct Bucket {
+        uint32_t pos[kRingCap]{};
+        uint8_t  count  = 0u;
+        uint8_t  cursor = 0u;
+    };
+
+    SuffixMatcher()
+        : table_(kTableSize) {
+        history_.reserve(16384u);
     }
 
     void reset() noexcept {
         history_.clear();
-        table3_.fill(0u);
-        table4_.fill(0u);
+        for (auto& b : table_) {
+            b.count  = 0u;
+            b.cursor = 0u;
+        }
     }
 
     void ingest(int32_t token_id) {
         history_.push_back(token_id);
         const size_t n = history_.size();
-        // Once token at index (n - 1) is appended, the n-gram ending at (n - 2)
-        // has a known continuation token at (n - 1). Store 1-based index (end + 1).
-        if (n >= 4) {
-            const size_t end = n - 2;
-            const uint32_t h3 = hash3(history_[end - 2], history_[end - 1], history_[end]);
-            table3_[h3 & kTableMask] = static_cast<uint32_t>(end + 1);
-        }
-        if (n >= 5) {
-            const size_t end = n - 2;
-            const uint32_t h4 = hash4(history_[end - 3], history_[end - 2], history_[end - 1], history_[end]);
-            table4_[h4 & kTableMask] = static_cast<uint32_t>(end + 1);
+        if (n >= 3u) {
+            const uint32_t end = static_cast<uint32_t>(n - 1u);
+            const uint32_t h3  = hash3(history_[n - 3u], history_[n - 2u], history_[n - 1u]);
+            Bucket& b          = table_[h3 & kTableMask];
+            b.pos[b.cursor]    = end;
+            b.cursor           = static_cast<uint8_t>((b.cursor + 1u) & (kRingCap - 1u));
+            if (b.count < kRingCap) {
+                ++b.count;
+            }
         }
     }
 
@@ -53,50 +57,109 @@ public:
     }
 
     // Attempts to propose up to max_k draft tokens following history_.back().
-    // Returns the number of tokens written to out_drafts (0 on miss).
+    // Returns the number of tokens written to out_drafts (0 on miss or low confidence).
     [[nodiscard]] uint32_t propose(int32_t* out_drafts, uint32_t max_k) const noexcept {
         const size_t n = history_.size();
-        if (max_k == 0 || n < 4) {
-            return 0;
+        if (max_k == 0u || n < 4u) {
+            return 0u;
         }
 
-        const size_t tail = n - 1;
+        const size_t   tail = n - 1u;
+        const uint32_t h3   = hash3(history_[tail - 2u], history_[tail - 1u], history_[tail]);
+        const Bucket&  b    = table_[h3 & kTableMask];
 
-        // 1. Prefer exact 4-gram match (highest precision)
-        if (n >= 5) {
-            const uint32_t h4    = hash4(history_[tail - 3], history_[tail - 2], history_[tail - 1], history_[tail]);
-            const uint32_t entry = table4_[h4 & kTableMask];
-            if (entry != 0) {
-                const size_t pos = static_cast<size_t>(entry - 1);
-                if (pos >= 3 && pos < tail &&
-                    history_[pos]     == history_[tail] &&
-                    history_[pos - 1] == history_[tail - 1] &&
-                    history_[pos - 2] == history_[tail - 2] &&
-                    history_[pos - 3] == history_[tail - 3]) {
-                    return copy_continuation(pos, tail, out_drafts, max_k);
-                }
+        uint32_t best_match_len = 0u;
+        size_t   best_end       = 0u;
+        uint32_t exact3_count   = 0u;
+        int32_t  first_next3    = 0;
+        bool     all_agree3     = true;
+
+        for (uint8_t ri = 0u; ri < b.count; ++ri) {
+            const size_t cand_end = static_cast<size_t>(b.pos[ri]);
+            if (cand_end < 2u || cand_end >= tail) {
+                continue;
+            }
+            if (history_[cand_end]      != history_[tail] ||
+                history_[cand_end - 1u] != history_[tail - 1u] ||
+                history_[cand_end - 2u] != history_[tail - 2u]) {
+                continue;
+            }
+
+            const int32_t next_tok = history_[cand_end + 1u];
+            if (exact3_count == 0u) {
+                first_next3 = next_tok;
+            } else if (next_tok != first_next3) {
+                all_agree3 = false;
+            }
+            ++exact3_count;
+
+            uint32_t match_len = 3u;
+            const uint32_t max_ext = static_cast<uint32_t>(std::min<size_t>(
+                kMaxCheck, std::min<size_t>(cand_end + 1u, n)
+            ));
+            while (match_len < max_ext &&
+                   history_[cand_end - match_len] == history_[tail - match_len]) {
+                ++match_len;
+            }
+
+            if (match_len > best_match_len ||
+                (match_len == best_match_len && cand_end > best_end)) {
+                best_match_len = match_len;
+                best_end       = cand_end;
             }
         }
 
-        // 2. Fallback to exact 3-gram match
-        {
-            const uint32_t h3    = hash3(history_[tail - 2], history_[tail - 1], history_[tail]);
-            const uint32_t entry = table3_[h3 & kTableMask];
-            if (entry != 0) {
-                const size_t pos = static_cast<size_t>(entry - 1);
-                if (pos >= 2 && pos < tail &&
-                    history_[pos]     == history_[tail] &&
-                    history_[pos - 1] == history_[tail - 1] &&
-                    history_[pos - 2] == history_[tail - 2]) {
-                    return copy_continuation(pos, tail, out_drafts, max_k);
-                }
-            }
+        if (best_match_len == 0u) {
+            return 0u;
         }
 
-        return 0;
+        const uint32_t avail = std::min<uint32_t>(max_k, static_cast<uint32_t>(tail - best_end));
+        uint32_t drafted = 0u;
+        if (best_match_len >= 5u) {
+            drafted = avail;
+        } else if (best_match_len == 4u) {
+            drafted = std::min<uint32_t>(avail, 2u);
+        } else if (best_match_len == 3u) {
+            drafted = (avail >= 1u && all_agree3) ? 1u : 0u;
+        }
+
+        for (uint32_t i = 0u; i < drafted; ++i) {
+            out_drafts[i] = history_[best_end + 1u + i];
+        }
+        return drafted;
     }
 
     [[nodiscard]] size_t size() const noexcept { return history_.size(); }
+
+    static bool self_test() {
+        SuffixMatcher sm;
+        int32_t out[3]{};
+
+        // 1. Conflicting 3-gram continuation -> gated to 0
+        const int32_t s1[] = {1, 2, 3, 10, 99, 1, 2, 3, 20, 1, 2, 3};
+        sm.ingest_batch(s1, sizeof(s1) / sizeof(s1[0]));
+        if (sm.propose(out, 3u) != 0u) return false;
+
+        // 2. Unanimous 3-gram continuation -> drafts exactly 1
+        sm.reset();
+        const int32_t s2[] = {1, 2, 3, 42, 99, 1, 2, 3};
+        sm.ingest_batch(s2, sizeof(s2) / sizeof(s2[0]));
+        if (sm.propose(out, 3u) != 1u || out[0] != 42) return false;
+
+        // 3. Longer match (5 tokens) beats more recent shorter match (4 tokens)
+        sm.reset();
+        const int32_t s3[] = {7, 8, 9, 10, 11, 50, 51, 52, 99, 8, 9, 10, 11, 60, 61, 62, 7, 8, 9, 10, 11};
+        sm.ingest_batch(s3, sizeof(s3) / sizeof(s3[0]));
+        if (sm.propose(out, 3u) != 3u || out[0] != 50 || out[1] != 51 || out[2] != 52) return false;
+
+        // 4. 4-gram match caps at 2 tokens
+        sm.reset();
+        const int32_t s4[] = {100, 101, 102, 103, 70, 71, 72, 99, 100, 101, 102, 103};
+        sm.ingest_batch(s4, sizeof(s4) / sizeof(s4[0]));
+        if (sm.propose(out, 3u) != 2u || out[0] != 70 || out[1] != 71) return false;
+
+        return true;
+    }
 
 private:
     static inline uint32_t mix32(uint32_t x) noexcept {
@@ -115,23 +178,8 @@ private:
         return h;
     }
 
-    static inline uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
-        uint32_t h = hash3(a, b, c);
-        return mix32(h ^ (static_cast<uint32_t>(d) * 0x27d4eb2fu));
-    }
-
-    uint32_t copy_continuation(size_t match_pos, size_t tail, int32_t* out_drafts, uint32_t max_k) const noexcept {
-        const size_t   avail = tail - match_pos;
-        const uint32_t take  = static_cast<uint32_t>(std::min<size_t>(max_k, avail));
-        for (uint32_t i = 0; i < take; ++i) {
-            out_drafts[i] = history_[match_pos + 1 + i];
-        }
-        return take;
-    }
-
-    std::vector<int32_t>            history_;
-    std::array<uint32_t, kTableSize> table3_{};
-    std::array<uint32_t, kTableSize> table4_{};
+    std::vector<int32_t> history_;
+    std::vector<Bucket>  table_;
 };
 
 } // namespace qwen4

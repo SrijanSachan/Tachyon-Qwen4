@@ -457,6 +457,59 @@ std::vector<int32_t> build_ascii_draft_vocab(
     return ids;
 }
 
+std::vector<int32_t> build_ranked_ascii_draft_vocab(
+    const qwen4::GgufTokenizer& tok, uint32_t vocab_size, uint32_t target_ascii_cap
+) {
+    constexpr uint32_t kSpecialStart = 248000u;
+    std::vector<int32_t> ids;
+    ids.reserve((target_ascii_cap > 0u ? target_ascii_cap : 100000u) +
+                (vocab_size > kSpecialStart ? (vocab_size - kSpecialStart) : 0u));
+    std::vector<uint8_t> used(vocab_size, 0u);
+
+    auto add_id = [&](uint32_t id) {
+        if (id < vocab_size && !used[id]) {
+            used[id] = 1u;
+            ids.push_back(static_cast<int32_t>(id));
+        }
+    };
+
+    // Scan regular BPE token IDs in ascending merge-rank (descending corpus frequency) order
+    uint32_t ascii_added = 0u;
+    const uint32_t scan_end = std::min<uint32_t>(kSpecialStart, vocab_size);
+    for (uint32_t id = 0u; id < scan_end; ++id) {
+        if (target_ascii_cap > 0u && ascii_added >= target_ascii_cap) break;
+        const std::string s = tok.decode_token(static_cast<int32_t>(id));
+        if (s.empty()) continue;
+        bool is_ascii = true;
+        for (unsigned char c : s) {
+            if (!((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t')) {
+                is_ascii = false;
+                break;
+            }
+        }
+        if (is_ascii) {
+            add_id(id);
+            ++ascii_added;
+        }
+    }
+
+    // Always include special control tokens [248000 .. vocab_size - 1]
+    for (uint32_t id = kSpecialStart; id < vocab_size; ++id) {
+        add_id(id);
+    }
+
+    std::sort(ids.begin(), ids.end());
+    uint32_t max_ascii_id = 0u;
+    for (int32_t id : ids) {
+        if (id >= 0 && static_cast<uint32_t>(id) < kSpecialStart) {
+            max_ascii_id = std::max(max_ascii_id, static_cast<uint32_t>(id));
+        }
+    }
+    std::printf("[DraftVocab] Ranked base=%zu (%u ASCII BPE + specials, max_ascii_id=%u) + 512 dynamic ctx slots\n",
+                ids.size(), ascii_added, max_ascii_id);
+    return ids;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -505,7 +558,7 @@ int main(int argc, char** argv) {
 
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
-            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(448u, 1150u);
+            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(512u, 840u);
             if (loaded_hot > 0u) {
                 const float hot_err = model.self_test_static_hot_expert();
                 std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -520,6 +573,8 @@ int main(int argc, char** argv) {
 
         probe_hardware_roofline(loader, pool);
         model.self_test_strike2_kernels();
+        std::printf("[SelfTest] SuffixMatcher Longest-Match  : %s\n",
+                    qwen4::SuffixMatcher::self_test() ? "PASS" : "FAIL");
 
         if (model.mtp_available()) {
             model.set_hot_cache_enabled(false);
@@ -610,10 +665,62 @@ int main(int argc, char** argv) {
                                         ra600.avg_cpu_l0_23, ra600.avg_cpu_l24_39, ra600.avg_cpu_p1_ms, ra600.avg_cpu_p2_ms, ra600_ovh);
 
                             const uint32_t best_spin_us = (ra600.tok_s > ra.tok_s) ? 600u : 0u;
-                            best_s = std::max(best_s, std::max(ra.tok_s, ra600.tok_s));
+                            const auto&    ra_best_spin = (ra600.tok_s > ra.tok_s) ? ra600 : ra;
+                            best_s = std::max(best_s, ra_best_spin.tok_s);
                             model.set_pool_spin_us(best_spin_us);
                             std::printf("  [Pool] Selected spin_wait_us=%u (%.2f tok/s vs %.2f tok/s)\n",
                                         best_spin_us, std::max(ra.tok_s, ra600.tok_s), std::min(ra.tok_s, ra600.tok_s));
+
+                            // Phase B: Top-Rank ASCII DraftVocab A/B (98K vs 48K vs 32K)
+                            struct DraftCand { const char* label; uint32_t cap; double tok_s; double draft_ms; };
+                            DraftCand d_best{"98K-ASCII", 0u, ra_best_spin.tok_s, ra_best_spin.avg_draft_ms};
+                            for (const auto& cand : std::array<std::pair<const char*, uint32_t>, 2>{{{"48K-ASCII", 49152u}, {"32K-ASCII", 32768u}}}) {
+                                model.init_draft_vocab(build_ranked_ascii_draft_vocab(tokenizer, model.config().vocab_size, cand.second));
+                                const auto rd = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                                std::printf("  [DraftVocab %s] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | draft=%.1fms verify=%.1fms cpu=%.1fms\n",
+                                            cand.first, rd.tok_s, rd.accept_rate, rd.avg_emitted, rd.avg_draft_k,
+                                            rd.avg_draft_ms, rd.avg_verify_ms, rd.avg_cpu_moe_ms);
+                                if (rd.tok_s > d_best.tok_s) {
+                                    d_best = {cand.first, cand.second, rd.tok_s, rd.avg_draft_ms};
+                                }
+                            }
+                            if (d_best.cap == 0u) {
+                                model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 98304u));
+                            } else {
+                                model.init_draft_vocab(build_ranked_ascii_draft_vocab(tokenizer, model.config().vocab_size, d_best.cap));
+                            }
+                            std::printf("  [DraftVocab] Selected %s (%.2f tok/s, draft=%.1fms)\n",
+                                        d_best.label, d_best.tok_s, d_best.draft_ms);
+                            best_s = std::max(best_s, d_best.tok_s);
+
+                            // Phase B: Adaptive-K Confidence Threshold Quick A/B
+                            struct AkCand { const char* label; float k2; float k3; float cum; };
+                            const AkCand ak_cands[3] = {
+                                {"tight",   0.65f, 0.80f, 0.55f},
+                                {"default", 0.55f, 0.72f, 0.45f},
+                                {"loose",   0.45f, 0.65f, 0.35f},
+                            };
+                            AkCand best_ak = ak_cands[1];
+                            double best_ak_toks = 0.0;
+                            for (const auto& ak : ak_cands) {
+                                sc.k2_conf_thresh  = ak.k2;
+                                sc.k3_conf_thresh  = ak.k3;
+                                sc.cum_conf_thresh = ak.cum;
+                                model.set_spec_config(sc);
+                                const auto rak = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                                std::printf("  [AdaptK %s (%.2f/%.2f/%.2f)] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | draft=%.1fms\n",
+                                            ak.label, ak.k2, ak.k3, ak.cum, rak.tok_s, rak.accept_rate,
+                                            rak.avg_emitted, rak.avg_draft_k, rak.avg_draft_ms);
+                                if (rak.tok_s > best_ak_toks) {
+                                    best_ak_toks = rak.tok_s;
+                                    best_ak      = ak;
+                                }
+                            }
+                            sc.k2_conf_thresh  = best_ak.k2;
+                            sc.k3_conf_thresh  = best_ak.k3;
+                            sc.cum_conf_thresh = best_ak.cum;
+                            model.set_spec_config(sc);
+                            best_s = std::max(best_s, best_ak_toks);
 
                             const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
                             const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
@@ -625,7 +732,7 @@ int main(int argc, char** argv) {
 
                             if (model.static_hot_expert_count() == 0u) {
                                 model.save_hot_freq_file(hot_freq_path);
-                                const uint32_t built = model.build_static_iq3s_hot_cache(448u, 1150u);
+                                const uint32_t built = model.build_static_iq3s_hot_cache(512u, 840u);
                                 if (built > 0u) {
                                     const float hot_err = model.self_test_static_hot_expert();
                                     std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -633,7 +740,7 @@ int main(int argc, char** argv) {
                                     const auto rh = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
                                     const double h_other = rh.avg_verify_ms - (rh.avg_stage_ms + rh.avg_cpu_moe_ms + rh.avg_lm_sync_ms + rh.avg_mtp_ref_ms);
                                     const double rh_hot_l023 = rh.hot_hit_pct * (40.0 / 24.0);
-                                    std::printf("  [Hot448 Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                    std::printf("  [Hot512 Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                                                 rh.tok_s, rh.tok_s / std::max(r0.tok_s, 1e-6),
                                                 rh.accept_rate, rh.avg_emitted, rh.avg_draft_k, rh.suffix_pct, rh.avg_uniq_exps, rh_hot_l023,
                                                 rh.avg_draft_ms, rh.avg_verify_ms,
@@ -642,12 +749,44 @@ int main(int argc, char** argv) {
                                     const auto rhs = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
                                     const double hs_other = rhs.avg_verify_ms - (rhs.avg_stage_ms + rhs.avg_cpu_moe_ms + rhs.avg_lm_sync_ms + rhs.avg_mtp_ref_ms);
                                     const double rhs_hot_l023 = rhs.hot_hit_pct * (40.0 / 24.0);
-                                    std::printf("  [Hot448 Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                    std::printf("  [Hot512 Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                                                 rhs.tok_s, rhs.accept_rate, rhs.avg_emitted, rhs.avg_draft_k, rhs.suffix_pct, rhs.avg_uniq_exps, rhs_hot_l023,
                                                 rhs.avg_draft_ms, rhs.avg_verify_ms,
                                                 rhs.avg_stage_ms, rhs.avg_cpu_moe_ms, rhs.avg_lm_sync_ms, rhs.avg_mtp_ref_ms, hs_other);
                                 }
                             }
+
+                            // Phase B: 120-token Code-Edit Repetition Mini-Benchmark
+                            const std::string edit_prompt =
+                                "Refactor this C++ struct cleanly by adding a `void clear()` method, keeping all existing methods and names unchanged:\n"
+                                "```cpp\n"
+                                "struct RingBuffer {\n"
+                                "    std::vector<float> data;\n"
+                                "    size_t head = 0;\n"
+                                "    size_t tail = 0;\n"
+                                "    size_t count = 0;\n"
+                                "    explicit RingBuffer(size_t cap) : data(cap, 0.0f) {}\n"
+                                "    bool empty() const { return count == 0; }\n"
+                                "    bool full() const { return count == data.size(); }\n"
+                                "    void push(float v) {\n"
+                                "        if (full()) return;\n"
+                                "        data[tail] = v;\n"
+                                "        tail = (tail + 1) % data.size();\n"
+                                "        ++count;\n"
+                                "    }\n"
+                                "    float pop() {\n"
+                                "        if (empty()) return 0.0f;\n"
+                                "        float v = data[head];\n"
+                                "        head = (head + 1) % data.size();\n"
+                                "        --count;\n"
+                                "        return v;\n"
+                                "    }\n"
+                                "};\n"
+                                "```";
+                            const auto rce = run_generation(model, tokenizer, edit_prompt, greedy, 3, 120u, false);
+                            std::printf("  [CodeEdit Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | draft=%.1fms verify=%.1fms\n",
+                                        rce.tok_s, rce.accept_rate, rce.avg_emitted, rce.avg_draft_k, rce.suffix_pct,
+                                        rce.avg_draft_ms, rce.avg_verify_ms);
 
                             best_k = 3; // Interactive chat uses Adaptive K<=3 + Suffix Matcher
                         }
@@ -670,7 +809,7 @@ int main(int argc, char** argv) {
                     const bool ok = model.save_hot_freq_file(hot_freq_path);
                     std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
                     if (ok) {
-                        model.build_static_iq3s_hot_cache(448u, 900u);
+                        model.build_static_iq3s_hot_cache(512u, 840u);
                     }
                     continue;
                 }

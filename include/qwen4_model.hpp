@@ -164,7 +164,7 @@ public:
     static constexpr uint32_t kHotLayerLimit = 24u;
     bool     load_hot_freq_file(const std::string& path);
     bool     save_hot_freq_file(const std::string& path) const;
-    uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 448u, uint32_t min_free_vram_mib = 1150u);
+    uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 512u, uint32_t min_free_vram_mib = 840u);
     void     clear_static_hot_cache();
     [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_; }
     float    self_test_static_hot_expert();
