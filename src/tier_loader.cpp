@@ -154,6 +154,10 @@ void TierLoader::unload() noexcept {
             CloseHandle(shard.file_handle);
             shard.file_handle = INVALID_HANDLE_VALUE;
         }
+        if (shard.direct_file_handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(shard.direct_file_handle);
+            shard.direct_file_handle = INVALID_HANDLE_VALUE;
+        }
         if (shard.meta_ctx) {
             ggml_free(shard.meta_ctx);
             shard.meta_ctx = nullptr;
@@ -293,6 +297,8 @@ void TierLoader::load(const LoaderConfig& config) {
 
     // 1. Parse GGUF headers and open Win32 file handles (wide-path safe for spaces like "D:\QWEN 4\...")
     std::vector<bool> shard_needs_mmap(total_shards, false);
+    std::vector<bool> shard_has_tier3(total_shards, false);
+    std::vector<bool> shard_has_non_tier3_mmap(total_shards, false);
 
     for (uint32_t s = 0; s < total_shards; ++s) {
         ShardHandle& sh = shards_[s];
@@ -353,8 +359,10 @@ void TierLoader::load(const LoaderConfig& config) {
                 desc.nb[d] = gt->nb[d];
             }
 
-            if (desc.tier == MemoryTier::Tier3_NVMe ||
-                (desc.tier == MemoryTier::Tier2_RAM && config.mmap_ram_tier)) {
+            if (desc.tier == MemoryTier::Tier3_NVMe) {
+                shard_has_tier3[s] = true;
+            } else if (desc.tier == MemoryTier::Tier2_RAM && config.mmap_ram_tier) {
+                shard_has_non_tier3_mmap[s] = true;
                 shard_needs_mmap[s] = true;
             }
 
@@ -428,7 +436,30 @@ void TierLoader::load(const LoaderConfig& config) {
         stats_.ram_mmap = true;
     }
 
-    // 5. Map read-only shards (Tier-2 MoE when mmap_ram_tier == true, plus Tier-3 NVMe PLE table)
+    // 5. Open direct unbuffered Win32 handles for Tier-3-only shards (avoids OS standby-cache bloat).
+    for (uint32_t s = 0; s < total_shards; ++s) {
+        if (shard_has_tier3[s] && !shard_has_non_tier3_mmap[s]) {
+            ShardHandle& sh = shards_[s];
+            sh.direct_file_handle = CreateFileW(
+                sh.path.wstring().c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS,
+                nullptr
+            );
+            if (sh.direct_file_handle != INVALID_HANDLE_VALUE) {
+                stats_.nvme_direct = true;
+            } else {
+                shard_needs_mmap[s] = true; // Fallback to mmap only if NO_BUFFERING open fails
+            }
+        } else if (shard_has_tier3[s]) {
+            shard_needs_mmap[s] = true;
+        }
+    }
+
+    // 5B. Map read-only shards (Tier-2 MoE when mmap_ram_tier == true, or Tier-3 fallback mmap)
     for (uint32_t s = 0; s < total_shards; ++s) {
         if (!shard_needs_mmap[s]) {
             continue;
@@ -494,7 +525,7 @@ void TierLoader::load(const LoaderConfig& config) {
                     read_file_exact(sh.file_handle, t.file_offset, dst_ram, t.nbytes);
                 }
             } else {
-                t.data = static_cast<uint8_t*>(sh.mapped_base) + t.file_offset;
+                t.data = sh.mapped_base ? (static_cast<uint8_t*>(sh.mapped_base) + t.file_offset) : nullptr;
             }
         }
     } catch (...) {
@@ -531,12 +562,18 @@ NgramTableView TierLoader::get_ngram_table_view(std::string_view tensor_name) co
         }
     }
 
-    if (!target || target->tier != MemoryTier::Tier3_NVMe || !target->data) {
+    if (!target || target->tier != MemoryTier::Tier3_NVMe) {
+        return NgramTableView{};
+    }
+    const ShardHandle& sh = shards_[target->shard_index];
+    if (sh.direct_file_handle == INVALID_HANDLE_VALUE && !target->data) {
         return NgramTableView{};
     }
 
     NgramTableView view{};
     view.base_ptr    = static_cast<const uint8_t*>(target->data);
+    view.direct_file = sh.direct_file_handle;
+    view.file_offset = target->file_offset;
     view.dtype       = target->dtype;
     view.total_bytes = target->nbytes;
     // GGUF 2D embedding table layout: ne[0] = hidden/row dim, ne[1] = num_rows, nb[1] = row byte stride

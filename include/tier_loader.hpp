@@ -74,6 +74,7 @@ struct LoaderStats {
     size_t nvme_tensors  = 0;
     bool   ram_locked    = false;
     bool   ram_mmap      = false;
+    bool   nvme_direct   = false;
 };
 
 class TierLoader {
@@ -110,8 +111,9 @@ private:
         gguf_context*         gguf_ctx = nullptr;
         ggml_context*         meta_ctx = nullptr;
         uint64_t              data_offset = 0;
-        HANDLE                file_handle = INVALID_HANDLE_VALUE;
-        HANDLE                mapping_handle = nullptr;
+        HANDLE                file_handle        = INVALID_HANDLE_VALUE;
+        HANDLE                direct_file_handle = INVALID_HANDLE_VALUE;
+        HANDLE                mapping_handle     = nullptr;
         void*                 mapped_base = nullptr;
         uint64_t              file_size = 0;
     };

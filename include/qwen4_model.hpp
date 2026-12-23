@@ -140,11 +140,19 @@ public:
         double*                     out_prefill_ms = nullptr
     );
 
+    int32_t continue_prefill_with_mtp(
+        const std::vector<int32_t>& delta_ids,
+        uint32_t&                   pos_inout,
+        const SamplerParams&        sampler,
+        double*                     out_prefill_ms = nullptr
+    );
+
     SpecStepResult speculative_decode_step(
-        int32_t              cur_token,
-        uint32_t&            pos_inout,
-        uint32_t             draft_k,
-        const SamplerParams& sampler
+        int32_t                     cur_token,
+        uint32_t&                   pos_inout,
+        uint32_t                    draft_k,
+        const SamplerParams&        sampler,
+        const std::vector<int32_t>* stop_tokens = nullptr
     );
 
     MtpOracleStats evaluate_mtp_oracle(const std::vector<int32_t>& token_ids);
@@ -169,6 +177,7 @@ public:
     uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 480u, uint32_t min_free_vram_mib = 880u);
     void     clear_static_hot_cache();
     [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_; }
+    [[nodiscard]] PleCacheStats ple_cache_stats() const noexcept { return ngram_prefetcher_.stats(); }
     float    self_test_static_hot_expert();
     void     self_test_strike2_kernels();
 

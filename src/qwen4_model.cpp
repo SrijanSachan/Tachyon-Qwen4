@@ -1950,11 +1950,94 @@ int32_t Qwen4Model::prefill_with_mtp(
     return next_tok;
 }
 
+int32_t Qwen4Model::continue_prefill_with_mtp(
+    const std::vector<int32_t>& delta_ids,
+    uint32_t&                   pos_inout,
+    const SamplerParams&        sampler,
+    double*                     out_prefill_ms
+) {
+    if (pos_inout == 0u) {
+        return prefill_with_mtp(delta_ids, sampler, pos_inout, out_prefill_ms);
+    }
+    if (delta_ids.empty()) {
+        if (out_prefill_ms) *out_prefill_ms = 0.0;
+        return 0;
+    }
+
+    suffix_matcher_.ingest_batch(delta_ids.data(), delta_ids.size());
+    for (int32_t tid : delta_ids) register_draft_context_token(tid);
+
+    const auto     t0       = std::chrono::steady_clock::now();
+    const uint32_t base_pos = pos_inout;
+    int32_t        next_tok = 0;
+
+    if (!mtp_ready_) {
+        uint32_t pos = base_pos;
+        for (int32_t tid : delta_ids) {
+            next_tok = forward_token(tid, pos++, sampler).next_token_id;
+        }
+        pos_inout = pos;
+    } else {
+        const uint32_t hc_dim = cfg_.hc_count * cfg_.hidden_dim;
+        uint32_t dummy_u = 0, dummy_t = 0;
+
+        for (size_t start = 0; start < delta_ids.size(); ) {
+            const uint32_t n       = static_cast<uint32_t>(std::min<size_t>(kMaxVerifyBatch, delta_ids.size() - start));
+            const bool     is_last = (start + n == delta_ids.size());
+            const uint32_t cur_pos = base_pos + static_cast<uint32_t>(start);
+
+            forward_verify_batch(
+                delta_ids.data() + start, n, cur_pos,
+                false, is_last ? LogitMode::LastOnly : LogitMode::None,
+                dummy_u, dummy_t
+            );
+
+            if (cur_pos > 0u) {
+                mtp_forward_step(d_mtp_prev_H_, delta_ids[start], cur_pos - 1u, false, sampler);
+            }
+            for (uint32_t j = 0; j + 1 < n; ++j) {
+                mtp_forward_step(
+                    d_batch_saved_H_ + static_cast<size_t>(j) * hc_dim,
+                    delta_ids[start + j + 1],
+                    cur_pos + j,
+                    false, sampler
+                );
+            }
+            check_cuda_m(
+                cudaMemcpyAsync(d_mtp_prev_H_, d_batch_saved_H_ + static_cast<size_t>(n - 1) * hc_dim,
+                                hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                "continue_prefill save d_mtp_prev_H"
+            );
+
+            if (is_last) {
+                if (sampler.temperature <= 0.0f) {
+                    gpu_argmax(d_logits_, cfg_.vocab_size, d_next_token_, stream_);
+                    check_cuda_m(cudaMemcpyAsync(&next_tok, d_next_token_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "D2H continue_prefill argmax");
+                    check_cuda_m(cudaStreamSynchronize(stream_), "sync continue_prefill argmax");
+                } else {
+                    next_tok = sample_logits_cpu(sampler);
+                }
+            }
+            start += n;
+        }
+        pos_inout = base_pos + static_cast<uint32_t>(delta_ids.size());
+    }
+
+    if (out_prefill_ms) {
+        const auto t1 = std::chrono::steady_clock::now();
+        *out_prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    suffix_matcher_.ingest(next_tok);
+    register_draft_context_token(next_tok);
+    return next_tok;
+}
+
 SpecStepResult Qwen4Model::speculative_decode_step(
-    int32_t              cur_token,
-    uint32_t&            pos_inout,
-    uint32_t             draft_k,
-    const SamplerParams& sampler
+    int32_t                     cur_token,
+    uint32_t&                   pos_inout,
+    uint32_t                    draft_k,
+    const SamplerParams&        sampler,
+    const std::vector<int32_t>* stop_tokens
 ) {
     SpecStepResult res{};
     if (!mtp_ready_ || draft_k == 0 || pos_inout == 0 || pos_inout + draft_k + 1 >= cfg_.max_seq_len) {
@@ -2031,6 +2114,14 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     const auto t_after_batch = std::chrono::steady_clock::now();
 
     // 3. Accept / Reject verification (100% lossless against full 248,320-vocab target head)
+    auto is_stop_tok = [&](int32_t tok) -> bool {
+        if (!stop_tokens) return false;
+        for (int32_t st : *stop_tokens) {
+            if (tok == st) return true;
+        }
+        return false;
+    };
+
     uint32_t accepted  = 0;
     int32_t  final_tok = 0;
 
@@ -2042,9 +2133,14 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         );
         check_cuda_m(cudaStreamSynchronize(stream_), "sync batch argmax");
 
+        bool hit_stop = false;
         for (uint32_t k = 0; k < K; ++k) {
             if (target_argmax[k] == verify_tokens[k + 1]) {
                 res.emitted_tokens.push_back(verify_tokens[k + 1]);
+                if (is_stop_tok(verify_tokens[k + 1])) {
+                    hit_stop = true;
+                    break; // Keep stop token un-forwarded for exact multi-turn continuation
+                }
                 ++accepted;
             } else {
                 final_tok = target_argmax[k];
@@ -2052,7 +2148,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
                 break;
             }
         }
-        if (accepted == K) {
+        if (!hit_stop && accepted == K) {
             final_tok = target_argmax[K];
             res.emitted_tokens.push_back(final_tok);
         }
@@ -2106,6 +2202,10 @@ SpecStepResult Qwen4Model::speculative_decode_step(
 
             if (q_d > 0.0f && u01(rng_) * q_d <= p_d) {
                 res.emitted_tokens.push_back(d_tok);
+                if (is_stop_tok(d_tok)) {
+                    rejected = true; // Do not increment accepted or emit bonus token past stop
+                    break;
+                }
                 ++accepted;
             } else {
                 std::vector<SparseProb> resid;

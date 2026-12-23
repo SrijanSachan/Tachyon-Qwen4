@@ -15,10 +15,12 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -538,6 +540,210 @@ std::vector<int32_t> build_ranked_ascii_draft_vocab(
 
 } // namespace
 
+static std::string trim_ws(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
+static bool detect_think_loop(const std::vector<int32_t>& hist) noexcept {
+    const size_t n = hist.size();
+    if (n < 48u) return false;
+    const size_t max_l = std::min<size_t>(48u, n / 3u);
+    for (size_t L = 6u; L <= max_l; ++L) {
+        bool match = true;
+        for (size_t i = 0; i < L; ++i) {
+            const int32_t a = hist[n - 1u - i];
+            if (a != hist[n - 1u - L - i] || a != hist[n - 1u - 2u * L - i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+static int32_t lookup_single_token(const qwen4::GgufTokenizer& tok, const char* text, int32_t fallback = -1) {
+    const auto ids = tok.encode(text);
+    return (ids.size() == 1u) ? ids[0] : fallback;
+}
+
+static void run_chat_turn(
+    qwen4::Qwen4Model&          model,
+    const qwen4::GgufTokenizer& tokenizer,
+    const std::string&          user_text,
+    const qwen4::SamplerParams& sampler,
+    uint32_t                    draft_k,
+    uint32_t                    max_gen,
+    EffortLevel                 effort,
+    int32_t                     im_end_id,
+    int32_t                     think_open_id,
+    int32_t                     think_close_id,
+    const std::vector<int32_t>& nl2_ids,
+    const std::vector<int32_t>& stop_tokens,
+    uint32_t&                   chat_pos,
+    int32_t&                    pending_turn_end_tok
+) {
+    auto append_off_think = [&](std::vector<int32_t>& ids) {
+        if (effort == EffortLevel::Off && think_open_id >= 0 && think_close_id >= 0) {
+            ids.push_back(think_open_id);
+            ids.insert(ids.end(), nl2_ids.begin(), nl2_ids.end());
+            ids.push_back(think_close_id);
+            ids.insert(ids.end(), nl2_ids.begin(), nl2_ids.end());
+        }
+    };
+
+    double  prefill_ms = 0.0;
+    int32_t cur_tok    = 0;
+
+    auto do_fresh_turn = [&]() {
+        auto prompt_ids = tokenizer.encode_chat_prompt(user_text);
+        append_off_think(prompt_ids);
+        cur_tok = model.prefill_with_mtp(prompt_ids, sampler, chat_pos, &prefill_ms);
+        std::printf("\n[Prefill: %zu tok (ctx=%u/%u) | %.1f ms | Adapt+Suf K<=%u]\nAssistant> ",
+                    prompt_ids.size(), chat_pos, model.config().max_seq_len, prefill_ms, draft_k);
+        std::fflush(stdout);
+    };
+
+    if (chat_pos == 0u) {
+        do_fresh_turn();
+    } else {
+        std::vector<int32_t> delta;
+        if (pending_turn_end_tok >= 0) {
+            delta.push_back(pending_turn_end_tok);
+            if (im_end_id >= 0 && pending_turn_end_tok != im_end_id && pending_turn_end_tok != tokenizer.eos_token_id()) {
+                delta.push_back(im_end_id);
+            }
+        }
+        const std::string turn_str = "\n<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n";
+        const auto turn_ids = tokenizer.encode(turn_str);
+        delta.insert(delta.end(), turn_ids.begin(), turn_ids.end());
+        append_off_think(delta);
+
+        if (chat_pos + delta.size() + 256u >= model.config().max_seq_len) {
+            std::printf("\n[Context] Approaching max_seq_len — resetting conversation cleanly.\n");
+            model.reset_state();
+            chat_pos             = 0u;
+            pending_turn_end_tok = -1;
+            do_fresh_turn();
+        } else {
+            cur_tok = model.continue_prefill_with_mtp(delta, chat_pos, sampler, &prefill_ms);
+            std::printf("\n[Prefill: +%zu delta tok (ctx=%u/%u) | %.1f ms | Adapt+Suf K<=%u]\nAssistant> ",
+                        delta.size(), chat_pos, model.config().max_seq_len, prefill_ms, draft_k);
+            std::fflush(stdout);
+        }
+    }
+
+    auto is_stop = [&](int32_t tid) {
+        for (int32_t st : stop_tokens) {
+            if (tid == st) return true;
+        }
+        return false;
+    };
+
+    bool     in_think     = (effort != EffortLevel::Off && think_open_id >= 0 && think_close_id >= 0 && cur_tok == think_open_id);
+    uint32_t think_tokens = in_think ? 1u : 0u;
+    std::vector<int32_t> think_hist;
+    think_hist.reserve(256u);
+    if (in_think) think_hist.push_back(cur_tok);
+
+    size_t   gen_count      = 0u;
+    double   gen_ms         = 0.0;
+    uint32_t rounds         = 0u;
+    uint64_t total_accepted = 0u;
+    uint64_t total_drafted  = 0u;
+    uint64_t uniq_exps_acc  = 0u;
+    uint64_t hot_exps_acc   = 0u;
+    uint64_t tot_exps_acc   = 0u;
+
+    auto emit_tok = [&](int32_t tid) -> bool {
+        if (is_stop(tid)) {
+            pending_turn_end_tok = tid;
+            return false;
+        }
+        ++gen_count;
+        const std::string piece = tokenizer.decode_token(tid);
+        std::printf("%s", piece.c_str());
+        std::fflush(stdout);
+
+        if (think_open_id >= 0 && tid == think_open_id) {
+            in_think = true;
+            think_hist.clear();
+        } else if (think_close_id >= 0 && tid == think_close_id) {
+            in_think = false;
+            think_hist.clear();
+        } else if (in_think) {
+            ++think_tokens;
+            think_hist.push_back(tid);
+        }
+        return gen_count < max_gen;
+    };
+
+    if (emit_tok(cur_tok)) {
+        while (gen_count < max_gen) {
+            if (in_think && think_close_id >= 0) {
+                const bool loop_hit   = detect_think_loop(think_hist);
+                const bool budget_hit = (effort == EffortLevel::Low && think_tokens >= 192u);
+                if (loop_hit || budget_hit) {
+                    std::printf("\n[%s -> closing think]</think>\n\n", loop_hit ? "LoopGuard" : "Effort:Low");
+                    std::fflush(stdout);
+                    std::vector<int32_t> closure;
+                    closure.push_back(cur_tok);
+                    closure.push_back(think_close_id);
+                    closure.insert(closure.end(), nl2_ids.begin(), nl2_ids.end());
+                    cur_tok = model.continue_prefill_with_mtp(closure, chat_pos, sampler);
+                    in_think = false;
+                    think_hist.clear();
+                    if (!emit_tok(cur_tok)) break;
+                    continue;
+                }
+            }
+
+            if (chat_pos + draft_k + 2u >= model.config().max_seq_len) {
+                std::printf("\n[Context] Reached max_seq_len (%u).", model.config().max_seq_len);
+                pending_turn_end_tok = cur_tok;
+                break;
+            }
+
+            const auto sr = model.speculative_decode_step(cur_tok, chat_pos, draft_k, sampler, &stop_tokens);
+            gen_ms         += sr.total_ms;
+            total_accepted += sr.accepted_drafts;
+            total_drafted  += sr.drafted_count;
+            uniq_exps_acc  += sr.unique_experts_sum;
+            hot_exps_acc   += sr.hot_experts_sum;
+            tot_exps_acc   += sr.total_experts_sum;
+            ++rounds;
+
+            bool keep_going = true;
+            for (int32_t tid : sr.emitted_tokens) {
+                cur_tok = tid;
+                if (!emit_tok(tid)) {
+                    keep_going = false;
+                    break;
+                }
+            }
+            if (!keep_going) break;
+            pending_turn_end_tok = cur_tok;
+        }
+    }
+
+    if (gen_count > 0u && gen_ms > 0.0) {
+        const double tok_s    = (gen_count * 1000.0) / gen_ms;
+        const double accept   = total_drafted > 0u ? (100.0 * total_accepted / total_drafted) : 0.0;
+        const double avg_emit = rounds > 0u ? (static_cast<double>(gen_count) / rounds) : 1.0;
+        const double avg_k    = rounds > 0u ? (static_cast<double>(total_drafted) / rounds) : 0.0;
+        const double uniq_exp = rounds > 0u ? (static_cast<double>(uniq_exps_acc) / (rounds * 40.0)) : 8.0;
+        const double hot_l023 = tot_exps_acc > 0u ? ((100.0 * hot_exps_acc / tot_exps_acc) * (40.0 / 24.0)) : 0.0;
+        std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot_L0_23=%.1f%% | uniq_exp=%.1f/layer | ctx=%u/%u | effort=%s%s]\n",
+                    gen_count, gen_ms, tok_s, accept, avg_emit, avg_k, hot_l023, uniq_exp,
+                    chat_pos, model.config().max_seq_len, effort_name(effort),
+                    model.turbo_tail_skip() ? " | TURBO" : "");
+    }
+}
+
 int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
 #ifdef _WIN32
@@ -549,10 +755,25 @@ int main(int argc, char** argv) {
     } time_period_guard;
 #endif
     try {
+        bool     run_bench   = false;
+        uint32_t max_seq_len = 4096u;
         std::filesystem::path shard1 =
-            (argc > 1 && std::string_view(argv[1]).rfind("--", 0) != 0)
-                ? std::filesystem::path(argv[1])
-                : std::filesystem::path(R"(D:\QWEN 4\UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf)");
+            R"(D:\QWEN 4\UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf)";
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--help" || arg == "-h") {
+                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--ctx N] [--help]\n");
+                return 0;
+            } else if (arg == "--bench") {
+                run_bench = true;
+            } else if (arg == "--ctx" && i + 1 < argc) {
+                const long val = std::strtol(argv[++i], nullptr, 10);
+                max_seq_len = static_cast<uint32_t>(std::clamp<long>(val, 512L, 32768L));
+            } else if (arg.rfind("--", 0) != 0) {
+                shard1 = std::filesystem::path(arg);
+            }
+        }
 
         qwen4::LoaderConfig lcfg{};
         lcfg.shard_paths = { shard1 };
@@ -567,23 +788,29 @@ int main(int argc, char** argv) {
         std::printf("[Engine] Tier 2 (RAM) : %zu tensors | %.2f GiB (%s)\n",
                     st.ram_tensors, st.ram_bytes / GiB,
                     st.ram_mmap ? "read-only mmap" : (st.ram_locked ? "VirtualLock" : "unlocked"));
-        std::printf("[Engine] Tier 3 (NVMe): %zu tensors | %.2f GiB (mmap)\n", st.nvme_tensors, st.nvme_bytes / GiB);
+        std::printf("[Engine] Tier 3 (NVMe): %zu tensors | %.2f GiB (%s)\n",
+                    st.nvme_tensors, st.nvme_bytes / GiB,
+                    st.nvme_direct ? "direct Win32 + 64 MiB 8-way LRU" : "mmap fallback");
 
         qwen4::GgufTokenizer tokenizer;
         tokenizer.load(loader.primary_gguf_ctx());
 
-        int32_t think_open_id  = -1;
-        int32_t think_close_id = -1;
-        {
-            const auto to = tokenizer.encode("<think>");
-            const auto tc = tokenizer.encode("</think>");
-            if (to.size() == 1u) think_open_id  = to[0];
-            if (tc.size() == 1u) think_close_id = tc[0];
-            std::printf("[Tokenizer] Reasoning tags: <think>=%d | </think>=%d\n", think_open_id, think_close_id);
+        const int32_t think_open_id  = lookup_single_token(tokenizer, "<think>", -1);
+        const int32_t think_close_id = lookup_single_token(tokenizer, "</think>", -1);
+        const int32_t im_end_id      = lookup_single_token(tokenizer, "<|im_end|>", tokenizer.eos_token_id());
+        const auto    nl2_ids        = tokenizer.encode("\n\n");
+        std::printf("[Tokenizer] Reasoning tags: <think>=%d | </think>=%d | <|im_end|>=%d\n",
+                    think_open_id, think_close_id, im_end_id);
+
+        std::vector<int32_t> stop_tokens;
+        if (im_end_id >= 0) stop_tokens.push_back(im_end_id);
+        if (tokenizer.eos_token_id() >= 0 && tokenizer.eos_token_id() != im_end_id) {
+            stop_tokens.push_back(tokenizer.eos_token_id());
         }
 
         qwen4::PhysicalCorePool pool(8);
         qwen4::ModelConfig mcfg{};
+        mcfg.max_seq_len              = max_seq_len;
         mcfg.hot_cache_vram_bytes     = 0;
         mcfg.hot_promote_thresh       = 0;
         mcfg.max_promotions_per_token = 0;
@@ -607,285 +834,261 @@ int main(int argc, char** argv) {
                     model.mtp_available() ? "READY (Tier-1 VRAM)" : "unavailable",
                     vram_free / GiB, vram_total / GiB);
 
-        probe_hardware_roofline(loader, pool);
+        if (run_bench) {
+            probe_hardware_roofline(loader, pool);
+        }
         model.self_test_strike2_kernels();
         std::printf("[SelfTest] SuffixMatcher Longest-Match  : %s\n",
                     qwen4::SuffixMatcher::self_test() ? "PASS" : "FAIL");
 
+        // Phase D: Direct Win32 PLE (NO_BUFFERING) byte-for-byte self-test
+        {
+            const auto nv = loader.get_ngram_table_view();
+            bool ple_ok = false;
+            if (nv.is_direct_io() && nv.num_rows >= 4u && nv.row_bytes > 0u) {
+                qwen4::NgramPrefetcher pf(nv);
+                HANDLE h_buf = CreateFileW(
+                    (std::filesystem::path(shard1).parent_path() /
+                     std::filesystem::path(shard1.filename().string().replace(
+                         shard1.filename().string().find("00001"), 5, "00002"))).wstring().c_str(),
+                    GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr
+                );
+                if (h_buf != INVALID_HANDLE_VALUE) {
+                    ple_ok = true;
+                    std::vector<uint8_t> ref(nv.row_bytes);
+                    const uint64_t sample_rows[4] = {0u, 17u, 1023u, nv.num_rows - 1u};
+                    for (uint64_t r : sample_rows) {
+                        const uint8_t* p = pf.row_ptr(r);
+                        LARGE_INTEGER li{};
+                        li.QuadPart = static_cast<LONGLONG>(nv.file_offset + r * nv.row_bytes);
+                        DWORD got = 0u;
+                        if (!p || !SetFilePointerEx(h_buf, li, nullptr, FILE_BEGIN) ||
+                            !ReadFile(h_buf, ref.data(), static_cast<DWORD>(nv.row_bytes), &got, nullptr) ||
+                            got != nv.row_bytes ||
+                            std::memcmp(p, ref.data(), nv.row_bytes) != 0) {
+                            ple_ok = false;
+                            break;
+                        }
+                    }
+                    CloseHandle(h_buf);
+                }
+            }
+            std::printf("[SelfTest] Direct Win32 PLE (NO_BUFFERING): %s\n",
+                        nv.is_direct_io() ? (ple_ok ? "PASS" : "FAIL") : "SKIP (mmap)");
+        }
+
+        // Phase D: Multi-Turn Prefix Survival self-test
+        if (model.mtp_available()) {
+            qwen4::SamplerParams g0{};
+            g0.temperature = 0.0f;
+            const auto full_ids = tokenizer.encode_chat_prompt("Hello world, explain quicksort briefly.");
+            if (full_ids.size() >= 6u) {
+                const size_t split = full_ids.size() / 2u;
+                std::vector<int32_t> p1(full_ids.begin(), full_ids.begin() + static_cast<ptrdiff_t>(split));
+                std::vector<int32_t> p2(full_ids.begin() + static_cast<ptrdiff_t>(split), full_ids.end());
+
+                uint32_t pos_ref = 0u;
+                const int32_t tok_ref = model.prefill_with_mtp(full_ids, g0, pos_ref);
+
+                uint32_t pos_mt = 0u;
+                (void)model.prefill_with_mtp(p1, g0, pos_mt);
+                const int32_t tok_mt = model.continue_prefill_with_mtp(p2, pos_mt, g0);
+
+                const bool ok_mt = (tok_ref == tok_mt) && (pos_ref == pos_mt);
+                std::printf("[SelfTest] Multi-Turn Prefix Survival     : %s (ref=%d mt=%d pos=%u/%u)\n",
+                            ok_mt ? "PASS" : "FAIL", tok_ref, tok_mt, pos_ref, pos_mt);
+            }
+        }
+
         if (model.mtp_available()) {
             model.set_hot_cache_enabled(false);
 
-            qwen4::SamplerParams greedy{};
-            greedy.temperature = 0.0f;
-            const std::string bench_prompt = "implement binary search in c++";
-            constexpr uint32_t kBenchToks  = 160;
+            // Apply proven optimal defaults for fast-boot and chat
+            qwen4::SpecConfig sc{};
+            sc.shortlist_vocab  = 131072;
+            sc.adaptive_k       = true;
+            sc.use_suffix_draft = true;
+            sc.k2_conf_thresh   = 0.65f;
+            sc.k3_conf_thresh   = 0.80f;
+            sc.cum_conf_thresh  = 0.55f;
+            model.set_spec_config(sc);
+            model.set_pool_spin_us(600u);
 
-            std::printf("\n=== System 0 Clean Baseline Benchmark (%u greedy tokens) ===\n", kBenchToks);
-            run_generation(model, tokenizer, bench_prompt, greedy, 0, 24, false);
+            uint32_t best_k = 3u;
+            double   best_s = 0.0;
 
-            const auto r0 = run_generation(model, tokenizer, bench_prompt, greedy, 0, kBenchToks, false);
-            std::printf("  [Baseline K=0] %.2f tok/s\n", r0.tok_s);
+            if (run_bench) {
+                qwen4::SamplerParams greedy{};
+                greedy.temperature = 0.0f;
+                qwen4::SamplerParams stoch_bench{};
+                stoch_bench.temperature = 0.6f;
+                stoch_bench.top_k       = 20;
+                stoch_bench.top_p       = 0.95f;
+                const std::string bench_prompt = "implement binary search in c++";
+                constexpr uint32_t kBenchToks  = 160;
 
-            uint32_t best_k = 0;
-            double   best_s = r0.tok_s;
+                std::printf("\n=== Lean Benchmark Suite (%u greedy tokens, --bench) ===\n", kBenchToks);
+                run_generation(model, tokenizer, bench_prompt, greedy, 0, 24, false);
 
-            for (uint32_t k : {1u, 2u, 3u}) {
-                const auto rk = run_generation(model, tokenizer, bench_prompt, greedy, k, kBenchToks, false);
-                const bool exact = (rk.tokens == r0.tokens);
-                const double other_ms = rk.avg_verify_ms - (rk.avg_stage_ms + rk.avg_cpu_moe_ms + rk.avg_lm_sync_ms + rk.avg_mtp_ref_ms);
-                std::printf("  [MTP      K=%u] %.2f tok/s (%.2fx) | exact=%s | accept=%.1f%% | %.2f tok/rnd | uniq=%.1f/%u | draft=%.1fms verify=%.1fms (gpu_wait=%.1f cpu=%.1f lm=%.1f mtp_ref=%.1f other=%.1f)\n",
-                            k, rk.tok_s, rk.tok_s / std::max(r0.tok_s, 1e-6),
-                            exact ? "PASS" : "DIFF",
-                            rk.accept_rate, rk.avg_emitted, rk.avg_uniq_exps, (k + 1) * 8,
-                            rk.avg_draft_ms, rk.avg_verify_ms,
-                            rk.avg_stage_ms, rk.avg_cpu_moe_ms, rk.avg_lm_sync_ms, rk.avg_mtp_ref_ms, other_ms);
-                if (!exact) {
-                    const size_t nmin = std::min(r0.tokens.size(), rk.tokens.size());
-                    size_t diff_i = nmin;
-                    for (size_t i = 0; i < nmin; ++i) {
-                        if (r0.tokens[i] != rk.tokens[i]) { diff_i = i; break; }
-                    }
-                    if (diff_i < nmin) {
-                        std::printf("      -> first diff at tok %zu/%zu: base=%d ('%s') vs mtp=%d ('%s')\n",
-                                    diff_i, nmin, r0.tokens[diff_i], tokenizer.decode_token(r0.tokens[diff_i]).c_str(),
-                                    rk.tokens[diff_i], tokenizer.decode_token(rk.tokens[diff_i]).c_str());
-                    }
+                const auto r0 = run_generation(model, tokenizer, bench_prompt, greedy, 0, kBenchToks, false);
+                std::printf("  [Baseline K=0] %.2f tok/s\n", r0.tok_s);
+                best_s = r0.tok_s;
+
+                const auto r2 = run_generation(model, tokenizer, bench_prompt, greedy, 2, kBenchToks, false);
+                const bool exact2 = (r2.tokens == r0.tokens);
+                const double r2_other = r2.avg_verify_ms - (r2.avg_stage_ms + r2.avg_cpu_moe_ms + r2.avg_lm_sync_ms + r2.avg_mtp_ref_ms);
+                std::printf("  [MTP      K=2] %.2f tok/s (%.2fx) | exact=%s | accept=%.1f%% | %.2f tok/rnd | uniq=%.1f/24 | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            r2.tok_s, r2.tok_s / std::max(r0.tok_s, 1e-6), exact2 ? "PASS" : "DIFF",
+                            r2.accept_rate, r2.avg_emitted, r2.avg_uniq_exps,
+                            r2.avg_draft_ms, r2.avg_verify_ms,
+                            r2.avg_stage_ms, r2.avg_cpu_moe_ms, r2.avg_lm_sync_ms, r2.avg_mtp_ref_ms, r2_other);
+                best_s = std::max(best_s, r2.tok_s);
+
+                const auto ra600 = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                const double a600_other = ra600.avg_verify_ms - (ra600.avg_stage_ms + ra600.avg_cpu_moe_ms + ra600.avg_lm_sync_ms + ra600.avg_mtp_ref_ms);
+                const double ra600_hot_l023 = ra600.hot_hit_pct * (40.0 / 24.0);
+                const double ra600_ovh = ra600.avg_cpu_moe_ms - ra600.avg_cpu_p1_ms - ra600.avg_cpu_p2_ms;
+                std::printf("  [Adapt+Suf spin=600us] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            ra600.tok_s, ra600.tok_s / std::max(r0.tok_s, 1e-6),
+                            ra600.accept_rate, ra600.avg_emitted, ra600.avg_draft_k, ra600.suffix_pct, ra600.avg_uniq_exps, ra600_hot_l023,
+                            ra600.avg_draft_ms, ra600.avg_verify_ms,
+                            ra600.avg_stage_ms, ra600.avg_cpu_moe_ms, ra600.avg_lm_sync_ms, ra600.avg_mtp_ref_ms, a600_other);
+                std::printf("      -> cpu breakdown: L0-23=%.1fms L24-39=%.1fms | P1=%.1fms P2=%.1fms overhead=%.1fms\n",
+                            ra600.avg_cpu_l0_23, ra600.avg_cpu_l24_39, ra600.avg_cpu_p1_ms, ra600.avg_cpu_p2_ms, ra600_ovh);
+                best_s = std::max(best_s, ra600.tok_s);
+
+                const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
+                const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
+                const double ras_hot_l023 = ras.hot_hit_pct * (40.0 / 24.0);
+                std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras_hot_l023,
+                            ras.avg_draft_ms, ras.avg_verify_ms,
+                            ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
+
+                model.set_turbo_tail_skip(true);
+                const auto rt = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                model.set_turbo_tail_skip(false);
+                const double t_other = rt.avg_verify_ms - (rt.avg_stage_ms + rt.avg_cpu_moe_ms + rt.avg_lm_sync_ms + rt.avg_mtp_ref_ms);
+                std::printf("  [Turbo TailSkip-M1] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            rt.tok_s, rt.accept_rate, rt.avg_emitted, rt.avg_draft_k, rt.suffix_pct, rt.avg_uniq_exps,
+                            rt.avg_draft_ms, rt.avg_verify_ms,
+                            rt.avg_stage_ms, rt.avg_cpu_moe_ms, rt.avg_lm_sync_ms, rt.avg_mtp_ref_ms, t_other);
+
+                if (model.static_hot_expert_count() == 0u) {
+                    model.save_hot_freq_file(hot_freq_path);
+                    model.build_static_iq3s_hot_cache(480u, 880u);
                 }
-                if (rk.tok_s > best_s) {
-                    best_s = rk.tok_s;
-                    best_k = k;
-                }
+
+                const std::string edit_prompt =
+                    "Refactor this C++ struct cleanly by adding a `void clear()` method, keeping all existing methods and names unchanged:\n"
+                    "```cpp\n"
+                    "struct RingBuffer {\n"
+                    "    std::vector<float> data;\n"
+                    "    size_t head = 0;\n"
+                    "    size_t tail = 0;\n"
+                    "    size_t count = 0;\n"
+                    "    explicit RingBuffer(size_t cap) : data(cap, 0.0f) {}\n"
+                    "    bool empty() const { return count == 0; }\n"
+                    "    bool full() const { return count == data.size(); }\n"
+                    "    void push(float v) {\n"
+                    "        if (full()) return;\n"
+                    "        data[tail] = v;\n"
+                    "        tail = (tail + 1) % data.size();\n"
+                    "        ++count;\n"
+                    "    }\n"
+                    "    float pop() {\n"
+                    "        if (empty()) return 0.0f;\n"
+                    "        float v = data[head];\n"
+                    "        head = (head + 1) % data.size();\n"
+                    "        --count;\n"
+                    "        return v;\n"
+                    "    }\n"
+                    "};\n"
+                    "```";
+                const auto rce = run_generation(model, tokenizer, edit_prompt, greedy, 3, 120u, false);
+                std::printf("  [CodeEdit Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | draft=%.1fms verify=%.1fms\n",
+                            rce.tok_s, rce.accept_rate, rce.avg_emitted, rce.avg_draft_k, rce.suffix_pct,
+                            rce.avg_draft_ms, rce.avg_verify_ms);
             }
 
-            qwen4::SamplerParams stoch_bench{};
-            stoch_bench.temperature = 0.6f;
-            stoch_bench.top_k       = 20;
-            stoch_bench.top_p       = 0.95f;
-            const auto rs = run_generation(model, tokenizer, bench_prompt, stoch_bench, best_k, kBenchToks, false);
-            const double stoch_other_ms = rs.avg_verify_ms - (rs.avg_stage_ms + rs.avg_cpu_moe_ms + rs.avg_lm_sync_ms + rs.avg_mtp_ref_ms);
-            std::printf("  [Stoch T=0.6 K=%u] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd | uniq=%.1f/%u | draft=%.1fms verify=%.1fms (gpu_wait=%.1f cpu=%.1f lm=%.1f mtp_ref=%.1f other=%.1f)\n",
-                        best_k, rs.tok_s, rs.accept_rate, rs.avg_emitted, rs.avg_uniq_exps, (best_k + 1) * 8,
-                        rs.avg_draft_ms, rs.avg_verify_ms,
-                        rs.avg_stage_ms, rs.avg_cpu_moe_ms, rs.avg_lm_sync_ms, rs.avg_mtp_ref_ms, stoch_other_ms);
-                        {
-                            qwen4::SpecConfig sc{};
-                            sc.shortlist_vocab = 131072;
-                            sc.adaptive_k       = true;
-                            sc.use_suffix_draft = true;
-                            model.set_spec_config(sc);
+            std::printf("\n[Engine] Interactive chat ready | Adapt+Suf K<=%u | ctx=%u | spin=%uus | hot=%u%s | type /help for commands\n",
+                        best_k, model.config().max_seq_len, model.pool_spin_us(),
+                        model.static_hot_expert_count(),
+                        run_bench ? "" : " (fast-boot; pass --bench for full suite)");
 
-                            model.set_pool_spin_us(0u);
-                            const auto ra = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
-                            const double a_other = ra.avg_verify_ms - (ra.avg_stage_ms + ra.avg_cpu_moe_ms + ra.avg_lm_sync_ms + ra.avg_mtp_ref_ms);
-                            const double ra_hot_l023 = ra.hot_hit_pct * (40.0 / 24.0);
-                            const double ra_ovh = ra.avg_cpu_moe_ms - ra.avg_cpu_p1_ms - ra.avg_cpu_p2_ms;
-                            std::printf("  [Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                                        ra.tok_s, ra.tok_s / std::max(r0.tok_s, 1e-6),
-                                        ra.accept_rate, ra.avg_emitted, ra.avg_draft_k, ra.suffix_pct, ra.avg_uniq_exps, ra_hot_l023,
-                                        ra.avg_draft_ms, ra.avg_verify_ms,
-                                        ra.avg_stage_ms, ra.avg_cpu_moe_ms, ra.avg_lm_sync_ms, ra.avg_mtp_ref_ms, a_other);
-                            std::printf("      -> cpu breakdown: L0-23=%.1fms L24-39=%.1fms | P1=%.1fms P2=%.1fms overhead=%.1fms\n",
-                                        ra.avg_cpu_l0_23, ra.avg_cpu_l24_39, ra.avg_cpu_p1_ms, ra.avg_cpu_p2_ms, ra_ovh);
-
-                            model.set_pool_spin_us(600u);
-                            const auto ra600 = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
-                            const double a600_other = ra600.avg_verify_ms - (ra600.avg_stage_ms + ra600.avg_cpu_moe_ms + ra600.avg_lm_sync_ms + ra600.avg_mtp_ref_ms);
-                            const double ra600_hot_l023 = ra600.hot_hit_pct * (40.0 / 24.0);
-                            const double ra600_ovh = ra600.avg_cpu_moe_ms - ra600.avg_cpu_p1_ms - ra600.avg_cpu_p2_ms;
-                            std::printf("  [Adapt+Suf spin=600us] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                                        ra600.tok_s, ra600.tok_s / std::max(r0.tok_s, 1e-6),
-                                        ra600.accept_rate, ra600.avg_emitted, ra600.avg_draft_k, ra600.suffix_pct, ra600.avg_uniq_exps, ra600_hot_l023,
-                                        ra600.avg_draft_ms, ra600.avg_verify_ms,
-                                        ra600.avg_stage_ms, ra600.avg_cpu_moe_ms, ra600.avg_lm_sync_ms, ra600.avg_mtp_ref_ms, a600_other);
-                            std::printf("      -> cpu breakdown: L0-23=%.1fms L24-39=%.1fms | P1=%.1fms P2=%.1fms overhead=%.1fms\n",
-                                        ra600.avg_cpu_l0_23, ra600.avg_cpu_l24_39, ra600.avg_cpu_p1_ms, ra600.avg_cpu_p2_ms, ra600_ovh);
-
-                            const uint32_t best_spin_us = (ra600.tok_s > ra.tok_s) ? 600u : 0u;
-                            const auto&    ra_best_spin = (ra600.tok_s > ra.tok_s) ? ra600 : ra;
-                            best_s = std::max(best_s, ra_best_spin.tok_s);
-                            model.set_pool_spin_us(best_spin_us);
-                            std::printf("  [Pool] Selected spin_wait_us=%u (%.2f tok/s vs %.2f tok/s)\n",
-                                        best_spin_us, std::max(ra.tok_s, ra600.tok_s), std::min(ra.tok_s, ra600.tok_s));
-
-                            // Phase C: Top-Rank ASCII DraftVocab A/B (98K baseline vs 32K / 24K / 16K)
-                            struct DraftCand { const char* label; uint32_t cap; double tok_s; double draft_ms; };
-                            DraftCand d_best{"98K-ASCII", 0u, ra_best_spin.tok_s, ra_best_spin.avg_draft_ms};
-                            for (const auto& cand : std::array<std::pair<const char*, uint32_t>, 3>{{{"32K-ASCII", 32768u}, {"24K-ASCII", 24576u}, {"16K-ASCII", 16384u}}}) {
-                                model.init_draft_vocab(build_ranked_ascii_draft_vocab(tokenizer, model.config().vocab_size, cand.second));
-                                const auto rd = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
-                                std::printf("  [DraftVocab %s] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | draft=%.1fms verify=%.1fms cpu=%.1fms\n",
-                                            cand.first, rd.tok_s, rd.accept_rate, rd.avg_emitted, rd.avg_draft_k,
-                                            rd.avg_draft_ms, rd.avg_verify_ms, rd.avg_cpu_moe_ms);
-                                if (rd.tok_s > d_best.tok_s) {
-                                    d_best = {cand.first, cand.second, rd.tok_s, rd.avg_draft_ms};
-                                }
-                            }
-                            if (d_best.cap == 0u) {
-                                model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 98304u));
-                            } else {
-                                model.init_draft_vocab(build_ranked_ascii_draft_vocab(tokenizer, model.config().vocab_size, d_best.cap));
-                            }
-                            std::printf("  [DraftVocab] Selected %s (%.2f tok/s, draft=%.1fms)\n",
-                                        d_best.label, d_best.tok_s, d_best.draft_ms);
-                            best_s = std::max(best_s, d_best.tok_s);
-
-                            // Phase C: Tighter Adaptive-K Confidence Threshold Quick A/B
-                            struct AkCand { const char* label; float k2; float k3; float cum; };
-                            const AkCand ak_cands[3] = {
-                                {"tighter", 0.72f, 0.85f, 0.60f},
-                                {"tight",   0.65f, 0.80f, 0.55f},
-                                {"default", 0.55f, 0.72f, 0.45f},
-                            };
-                            AkCand best_ak = ak_cands[2];
-                            double best_ak_toks = 0.0;
-                            for (const auto& ak : ak_cands) {
-                                sc.k2_conf_thresh  = ak.k2;
-                                sc.k3_conf_thresh  = ak.k3;
-                                sc.cum_conf_thresh = ak.cum;
-                                model.set_spec_config(sc);
-                                const auto rak = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
-                                std::printf("  [AdaptK %s (%.2f/%.2f/%.2f)] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | draft=%.1fms\n",
-                                            ak.label, ak.k2, ak.k3, ak.cum, rak.tok_s, rak.accept_rate,
-                                            rak.avg_emitted, rak.avg_draft_k, rak.avg_draft_ms);
-                                if (rak.tok_s > best_ak_toks) {
-                                    best_ak_toks = rak.tok_s;
-                                    best_ak      = ak;
-                                }
-                            }
-                            sc.k2_conf_thresh  = best_ak.k2;
-                            sc.k3_conf_thresh  = best_ak.k3;
-                            sc.cum_conf_thresh = best_ak.cum;
-                            model.set_spec_config(sc);
-                            best_s = std::max(best_s, best_ak_toks);
-
-                            const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
-                            const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
-                            const double ras_hot_l023 = ras.hot_hit_pct * (40.0 / 24.0);
-                            std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                                        ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras_hot_l023,
-                                        ras.avg_draft_ms, ras.avg_verify_ms,
-                                        ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
-
-                            // Phase C: Opt-in Turbo TailSkip-M1 benchmark (immediately restored to lossless false)
-                            model.set_turbo_tail_skip(true);
-                            const auto rt = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
-                            model.set_turbo_tail_skip(false);
-                            const double t_other = rt.avg_verify_ms - (rt.avg_stage_ms + rt.avg_cpu_moe_ms + rt.avg_lm_sync_ms + rt.avg_mtp_ref_ms);
-                            std::printf("  [Turbo TailSkip-M1] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                                        rt.tok_s, rt.accept_rate, rt.avg_emitted, rt.avg_draft_k, rt.suffix_pct, rt.avg_uniq_exps,
-                                        rt.avg_draft_ms, rt.avg_verify_ms,
-                                        rt.avg_stage_ms, rt.avg_cpu_moe_ms, rt.avg_lm_sync_ms, rt.avg_mtp_ref_ms, t_other);
-
-                            if (model.static_hot_expert_count() == 0u) {
-                                model.save_hot_freq_file(hot_freq_path);
-                                const uint32_t built = model.build_static_iq3s_hot_cache(480u, 880u);
-                                if (built > 0u) {
-                                    const float hot_err = model.self_test_static_hot_expert();
-                                    std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
-
-                                    const auto rh = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
-                                    const double h_other = rh.avg_verify_ms - (rh.avg_stage_ms + rh.avg_cpu_moe_ms + rh.avg_lm_sync_ms + rh.avg_mtp_ref_ms);
-                                    const double rh_hot_l023 = rh.hot_hit_pct * (40.0 / 24.0);
-                                    std::printf("  [Hot512 Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                                                rh.tok_s, rh.tok_s / std::max(r0.tok_s, 1e-6),
-                                                rh.accept_rate, rh.avg_emitted, rh.avg_draft_k, rh.suffix_pct, rh.avg_uniq_exps, rh_hot_l023,
-                                                rh.avg_draft_ms, rh.avg_verify_ms,
-                                                rh.avg_stage_ms, rh.avg_cpu_moe_ms, rh.avg_lm_sync_ms, rh.avg_mtp_ref_ms, h_other);
-
-                                    const auto rhs = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
-                                    const double hs_other = rhs.avg_verify_ms - (rhs.avg_stage_ms + rhs.avg_cpu_moe_ms + rhs.avg_lm_sync_ms + rhs.avg_mtp_ref_ms);
-                                    const double rhs_hot_l023 = rhs.hot_hit_pct * (40.0 / 24.0);
-                                    std::printf("  [Hot512 Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                                                rhs.tok_s, rhs.accept_rate, rhs.avg_emitted, rhs.avg_draft_k, rhs.suffix_pct, rhs.avg_uniq_exps, rhs_hot_l023,
-                                                rhs.avg_draft_ms, rhs.avg_verify_ms,
-                                                rhs.avg_stage_ms, rhs.avg_cpu_moe_ms, rhs.avg_lm_sync_ms, rhs.avg_mtp_ref_ms, hs_other);
-                                }
-                            }
-
-                            // Phase B: 120-token Code-Edit Repetition Mini-Benchmark
-                            const std::string edit_prompt =
-                                "Refactor this C++ struct cleanly by adding a `void clear()` method, keeping all existing methods and names unchanged:\n"
-                                "```cpp\n"
-                                "struct RingBuffer {\n"
-                                "    std::vector<float> data;\n"
-                                "    size_t head = 0;\n"
-                                "    size_t tail = 0;\n"
-                                "    size_t count = 0;\n"
-                                "    explicit RingBuffer(size_t cap) : data(cap, 0.0f) {}\n"
-                                "    bool empty() const { return count == 0; }\n"
-                                "    bool full() const { return count == data.size(); }\n"
-                                "    void push(float v) {\n"
-                                "        if (full()) return;\n"
-                                "        data[tail] = v;\n"
-                                "        tail = (tail + 1) % data.size();\n"
-                                "        ++count;\n"
-                                "    }\n"
-                                "    float pop() {\n"
-                                "        if (empty()) return 0.0f;\n"
-                                "        float v = data[head];\n"
-                                "        head = (head + 1) % data.size();\n"
-                                "        --count;\n"
-                                "        return v;\n"
-                                "    }\n"
-                                "};\n"
-                                "```";
-                            const auto rce = run_generation(model, tokenizer, edit_prompt, greedy, 3, 120u, false);
-                            std::printf("  [CodeEdit Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | draft=%.1fms verify=%.1fms\n",
-                                        rce.tok_s, rce.accept_rate, rce.avg_emitted, rce.avg_draft_k, rce.suffix_pct,
-                                        rce.avg_draft_ms, rce.avg_verify_ms);
-
-                            best_k = 3; // Interactive chat uses Adaptive K<=3 + Suffix Matcher
-                        }
-                                                                            
-            std::printf("\n[Engine] Interactive chat ready using Adapt+Suf K<=%u (%.2f tok/s peak, spin=%uus) | type /help for commands\n",
-                        best_k, best_s, model.pool_spin_us());
-
-            EffortLevel cur_effort = EffortLevel::High;
+            EffortLevel cur_effort           = EffortLevel::High;
+            uint32_t    chat_pos             = 0u;
+            int32_t     pending_turn_end_tok = -1;
             qwen4::SamplerParams chat_sampler{};
             chat_sampler.temperature = 0.6f;
             chat_sampler.top_k       = 20;
             chat_sampler.top_p       = 0.95f;
 
-            std::string line;
+            std::string raw_line;
             for (;;) {
                 std::printf("\nUser> ");
                 std::fflush(stdout);
-                if (!std::getline(std::cin, line) || line == "exit" || line == "quit") break;
+                if (!std::getline(std::cin, raw_line)) break;
+                const std::string line = trim_ws(raw_line);
                 if (line.empty()) continue;
-                if (line == "/help") {
-                    std::printf("[Commands] /effort off|low|high | /turbo (toggle cold rank-7 m=1 tail-skip) | /savehot | exit | quit\n");
-                    continue;
-                }
-                if (line == "/effort off") {
-                    cur_effort = EffortLevel::Off;
-                    std::printf("[Effort] Set to OFF (pre-closes <think>\\n\\n</think>\\n\\n)\n");
-                    continue;
-                }
-                if (line == "/effort low") {
-                    cur_effort = EffortLevel::Low;
-                    std::printf("[Effort] Set to LOW (concise reasoning hint)\n");
-                    continue;
-                }
-                if (line == "/effort high") {
-                    cur_effort = EffortLevel::High;
-                    std::printf("[Effort] Set to HIGH (full reasoning)\n");
-                    continue;
-                }
-                if (line == "/turbo") {
-                    model.set_turbo_tail_skip(!model.turbo_tail_skip());
-                    std::printf("[Turbo] Cold rank-7 m=1 tail-skip: %s\n", model.turbo_tail_skip() ? "ON" : "OFF");
-                    continue;
-                }
-                if (line == "/savehot") {
-                    const bool ok = model.save_hot_freq_file(hot_freq_path);
-                    std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
-                    if (ok) {
-                        model.build_static_iq3s_hot_cache(480u, 880u);
+                if (line == "exit" || line == "quit") break;
+
+                if (line.front() == '/') {
+                    if (line == "/help") {
+                        std::printf("[Commands] /effort [off|low|high] | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                    } else if (line == "/effort") {
+                        std::printf("[Effort] Current: %s (use /effort off|low|high)\n", effort_name(cur_effort));
+                    } else if (line == "/effort off") {
+                        cur_effort = EffortLevel::Off;
+                        std::printf("[Effort] Set to OFF (pre-closes <think>\\n\\n</think>\\n\\n)\n");
+                    } else if (line == "/effort low") {
+                        cur_effort = EffortLevel::Low;
+                        std::printf("[Effort] Set to LOW (192-token thinking budget + auto-close)\n");
+                    } else if (line == "/effort high" || line == "/effort on") {
+                        cur_effort = EffortLevel::High;
+                        std::printf("[Effort] Set to HIGH (full reasoning)\n");
+                    } else if (line == "/turbo") {
+                        model.set_turbo_tail_skip(!model.turbo_tail_skip());
+                        std::printf("[Turbo] Cold rank-7 m=1 tail-skip: %s\n", model.turbo_tail_skip() ? "ON" : "OFF");
+                    } else if (line == "/clear" || line == "/reset") {
+                        model.reset_state();
+                        chat_pos             = 0u;
+                        pending_turn_end_tok = -1;
+                        std::printf("[Chat] Conversation cleared (ctx=0)\n");
+                    } else if (line == "/stats") {
+                        size_t vf = 0, vt = 0;
+                        cudaMemGetInfo(&vf, &vt);
+                        const auto ps = model.ple_cache_stats();
+                        const uint64_t ple_tot = ps.hits + ps.misses;
+                        const double ple_pct = ple_tot > 0u ? (100.0 * ps.hits / ple_tot) : 0.0;
+                        std::printf("[Stats] VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | turbo=%s | spin=%uus\n",
+                                    vf / GiB, vt / GiB, model.static_hot_expert_count(),
+                                    chat_pos, model.config().max_seq_len,
+                                    ps.direct_io ? "direct" : "mmap", ple_pct,
+                                    static_cast<unsigned long long>(ps.hits),
+                                    static_cast<unsigned long long>(ple_tot),
+                                    ps.capacity_rows,
+                                    effort_name(cur_effort),
+                                    model.turbo_tail_skip() ? "ON" : "OFF",
+                                    model.pool_spin_us());
+                    } else if (line == "/savehot") {
+                        const bool ok = model.save_hot_freq_file(hot_freq_path);
+                        std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
+                        if (ok) {
+                            model.build_static_iq3s_hot_cache(480u, 880u);
+                        }
+                    } else {
+                        std::printf("[Unknown command] Type /help for commands.\n");
                     }
                     continue;
                 }
-                run_generation(model, tokenizer, line, chat_sampler, best_k, 1024, true,
-                               cur_effort, think_open_id, think_close_id);
+
+                run_chat_turn(
+                    model, tokenizer, line, chat_sampler, best_k, 1024u,
+                    cur_effort, im_end_id, think_open_id, think_close_id,
+                    nl2_ids, stop_tokens, chat_pos, pending_turn_end_tok
+                );
             }
         }
         return 0;
