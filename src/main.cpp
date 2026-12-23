@@ -483,6 +483,7 @@ int main(int argc, char** argv) {
                     vram_free / GiB, vram_total / GiB);
 
         probe_hardware_roofline(loader, pool);
+        model.self_test_strike2_kernels();
 
         if (model.mtp_available()) {
             model.set_hot_cache_enabled(false);
@@ -605,6 +606,11 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 if (!std::getline(std::cin, line) || line == "exit" || line == "quit") break;
                 if (line.empty()) continue;
+                if (line == "/savehot") {
+                    const bool ok = model.save_hot_freq_file(hot_freq_path);
+                    std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
+                    continue;
+                }
                 run_generation(model, tokenizer, line, chat_sampler, best_k, 1024, true);
             }
         }

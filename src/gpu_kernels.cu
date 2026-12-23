@@ -611,6 +611,535 @@ __global__ void scatter_weighted_add_kernel(
     }
 }
 
+// Strike #2: Pre-allocated Q8_1 activation scratch (4 * 256 = 1024 blocks = 36,864 bytes).
+struct BlockQ8_1Dev {
+    float  d;
+    int8_t qs[32];
+};
+static_assert(sizeof(BlockQ8_1Dev) == 36, "BlockQ8_1Dev must be 36 bytes");
+static BlockQ8_1Dev* g_d_q8_1_act = nullptr;
+
+__global__ void quantize_f32_to_q8_1_batch_kernel(
+    const float* __restrict__ x,
+    BlockQ8_1Dev* __restrict__ out,
+    uint32_t in_dim,
+    uint32_t in_stride
+) {
+    const uint32_t b    = blockIdx.x;
+    const uint32_t t    = blockIdx.y;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t n_blocks = in_dim >> 5;
+
+    const float v = __ldg(x + static_cast<size_t>(t) * in_stride + b * 32u + lane);
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
+    }
+    const float d     = amax / 127.0f;
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    BlockQ8_1Dev* dst = out + static_cast<size_t>(t) * n_blocks + b;
+    dst->qs[lane] = static_cast<int8_t>(__float2int_rn(v * inv_d));
+    if (lane == 0u) dst->d = d;
+}
+
+// Alignment-safe uint16_t pack for Q8_0 (34-byte blocks are 2-byte aligned, NOT 4-byte aligned).
+__device__ __forceinline__ int32_t load_q8_0_i32_safe(const uint8_t* qs_base, uint32_t sub) {
+    const uint16_t* w16 = reinterpret_cast<const uint16_t*>(qs_base) + sub * 2u;
+    const uint16_t  lo  = __ldg(w16);
+    const uint16_t  hi  = __ldg(w16 + 1u);
+    return static_cast<int32_t>(static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16));
+}
+
+template <int B>
+__global__ void matvec_q8_0_dp4a_widek_kernel(
+    const uint8_t* __restrict__ W,
+    const BlockQ8_1Dev* __restrict__ xq,
+    float* __restrict__ y,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    float scale,
+    bool accumulate
+) {
+    const uint32_t row = blockIdx.x;
+    if (row >= out_dim) return;
+
+    const uint32_t n_blocks   = in_dim >> 5;
+    const size_t   row_stride = static_cast<size_t>(n_blocks) * 34u;
+    const uint8_t* row_ptr    = W + static_cast<size_t>(row) * row_stride;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t sub  = lane & 7u;
+    const uint32_t grp  = lane >> 3;
+
+    float acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.0f;
+
+    for (uint32_t b = warp * 4u + grp; b < n_blocks; b += 16u) {
+        const uint8_t* blk = row_ptr + static_cast<size_t>(b) * 34u;
+        const float    d_w = __half2float(__ldg(reinterpret_cast<const half*>(blk)));
+        const int32_t  w4  = load_q8_0_i32_safe(blk + 2u, sub);
+
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const BlockQ8_1Dev* xb = xq + static_cast<size_t>(t) * n_blocks + b;
+            const int32_t       x4 = *reinterpret_cast<const int32_t*>(xb->qs + sub * 4u);
+            const int32_t       id = __dp4a(w4, x4, 0);
+            acc[t] = fmaf(d_w * xb->d, static_cast<float>(id), acc[t]);
+        }
+    }
+
+    __shared__ float s_red[B][4];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) {
+        acc[t] = warp_reduce_sum(acc[t]);
+        if (lane == 0u) s_red[t][warp] = acc[t];
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float  val  = (s_red[t][0] + s_red[t][1] + s_red[t][2] + s_red[t][3]) * scale;
+            const size_t oidx = static_cast<size_t>(t) * out_dim + row;
+            y[oidx] = accumulate ? (y[oidx] + val) : val;
+        }
+    }
+}
+
+template <int B>
+__global__ void matvec_q8_0_dp4a_batch_kernel(
+    const uint8_t* __restrict__ W,
+    const BlockQ8_1Dev* __restrict__ xq,
+    float* __restrict__ y,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    float scale,
+    bool accumulate
+) {
+    const uint32_t row  = blockIdx.x * (blockDim.x / kWarpSize) + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= out_dim) return;
+
+    const uint32_t n_blocks   = in_dim >> 5;
+    const size_t   row_stride = static_cast<size_t>(n_blocks) * 34u;
+    const uint8_t* row_ptr    = W + static_cast<size_t>(row) * row_stride;
+
+    const uint32_t grp = lane >> 3;
+    const uint32_t sub = lane & 7u;
+
+    float acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.0f;
+
+    for (uint32_t b = grp; b < n_blocks; b += 4u) {
+        const uint8_t* blk = row_ptr + static_cast<size_t>(b) * 34u;
+        const float    d_w = __half2float(__ldg(reinterpret_cast<const half*>(blk)));
+        const int32_t  w4  = load_q8_0_i32_safe(blk + 2u, sub);
+
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const BlockQ8_1Dev* xb = xq + static_cast<size_t>(t) * n_blocks + b;
+            const int32_t       x4 = *reinterpret_cast<const int32_t*>(xb->qs + sub * 4u);
+            const int32_t       id = __dp4a(w4, x4, 0);
+            acc[t] = fmaf(d_w * xb->d, static_cast<float>(id), acc[t]);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < B; ++t) {
+        acc[t] = warp_reduce_sum(acc[t]);
+        if (lane == 0u) {
+            const float  val  = acc[t] * scale;
+            const size_t oidx = static_cast<size_t>(t) * out_dim + row;
+            y[oidx] = accumulate ? (y[oidx] + val) : val;
+        }
+    }
+}
+
+// Strike #2: Vectorized uint16_t + shared-memory Q6_K batch matvec (8 half-warps/block, 16 threads/row).
+template <int B>
+__global__ void matvec_q6_K_vec_batch_kernel(
+    const uint8_t* __restrict__ W,
+    const float*   __restrict__ x,
+    float*         __restrict__ y,
+    uint32_t in_dim,
+    uint32_t in_stride,
+    uint32_t out_dim,
+    float scale,
+    bool accumulate
+) {
+    __shared__ float s_x[B][256];
+
+    const uint32_t hw_id = threadIdx.x >> 4;   // 0..7
+    const uint32_t l     = threadIdx.x & 15u;  // 0..15
+    const uint32_t row   = blockIdx.x * 8u + hw_id;
+
+    const uint32_t n_blocks   = in_dim >> 8;
+    const size_t   row_stride = static_cast<size_t>(n_blocks) * 210u;
+    const uint8_t* row_ptr    = (row < out_dim) ? (W + static_cast<size_t>(row) * row_stride) : nullptr;
+    const uint32_t is         = l >> 3;
+
+    float acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.0f;
+
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float* xb = x + static_cast<size_t>(t) * in_stride + static_cast<size_t>(b) * 256u;
+            s_x[t][threadIdx.x]        = __ldg(xb + threadIdx.x);
+            s_x[t][threadIdx.x + 128u] = __ldg(xb + threadIdx.x + 128u);
+        }
+        __syncthreads();
+
+        if (row_ptr != nullptr) {
+            const uint8_t* blk = row_ptr + static_cast<size_t>(b) * 210u;
+            const uint8_t* ql  = blk;
+            const uint8_t* qh  = blk + 128u;
+            const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192u);
+            const float    d   = __half2float(__ldg(reinterpret_cast<const half*>(blk + 208u)));
+
+            float b_acc[B];
+            #pragma unroll
+            for (int t = 0; t < B; ++t) b_acc[t] = 0.0f;
+
+            #pragma unroll
+            for (uint32_t half_idx = 0u; half_idx < 2u; ++half_idx) {
+                const uint8_t* ql_h = ql + half_idx * 64u;
+                const uint8_t* qh_h = qh + half_idx * 32u;
+                const int8_t*  sc_h = sc + half_idx * 8u;
+
+                const uint16_t ql0_16 = __ldg(reinterpret_cast<const uint16_t*>(ql_h + 2u * l));
+                const uint16_t ql1_16 = __ldg(reinterpret_cast<const uint16_t*>(ql_h + 32u + 2u * l));
+                const uint16_t qh0_16 = __ldg(reinterpret_cast<const uint16_t*>(qh_h + 2u * l));
+
+                const float s0 = static_cast<float>(__ldg(sc_h + is + 0u));
+                const float s2 = static_cast<float>(__ldg(sc_h + is + 2u));
+                const float s4 = static_cast<float>(__ldg(sc_h + is + 4u));
+                const float s6 = static_cast<float>(__ldg(sc_h + is + 6u));
+
+                const uint32_t ql0_a = ql0_16 & 0xFFu;
+                const uint32_t ql1_a = ql1_16 & 0xFFu;
+                const uint32_t qh0_a = qh0_16 & 0xFFu;
+                const float w1_a = s0 * static_cast<float>(static_cast<int>((ql0_a & 0x0Fu) | ((qh0_a & 0x03u) << 4)) - 32);
+                const float w2_a = s2 * static_cast<float>(static_cast<int>((ql1_a & 0x0Fu) | (((qh0_a >> 2) & 0x03u) << 4)) - 32);
+                const float w3_a = s4 * static_cast<float>(static_cast<int>((ql0_a >> 4)    | (((qh0_a >> 4) & 0x03u) << 4)) - 32);
+                const float w4_a = s6 * static_cast<float>(static_cast<int>((ql1_a >> 4)    | (((qh0_a >> 6) & 0x03u) << 4)) - 32);
+
+                const uint32_t ql0_b = ql0_16 >> 8;
+                const uint32_t ql1_b = ql1_16 >> 8;
+                const uint32_t qh0_b = qh0_16 >> 8;
+                const float w1_b = s0 * static_cast<float>(static_cast<int>((ql0_b & 0x0Fu) | ((qh0_b & 0x03u) << 4)) - 32);
+                const float w2_b = s2 * static_cast<float>(static_cast<int>((ql1_b & 0x0Fu) | (((qh0_b >> 2) & 0x03u) << 4)) - 32);
+                const float w3_b = s4 * static_cast<float>(static_cast<int>((ql0_b >> 4)    | (((qh0_b >> 4) & 0x03u) << 4)) - 32);
+                const float w4_b = s6 * static_cast<float>(static_cast<int>((ql1_b >> 4)    | (((qh0_b >> 6) & 0x03u) << 4)) - 32);
+
+                const uint32_t base = half_idx * 128u + 2u * l;
+                #pragma unroll
+                for (int t = 0; t < B; ++t) {
+                    const float* xs = s_x[t] + base;
+                    b_acc[t] = fmaf(w1_a, xs[0],  fmaf(w1_b, xs[1],  b_acc[t]));
+                    b_acc[t] = fmaf(w2_a, xs[32], fmaf(w2_b, xs[33], b_acc[t]));
+                    b_acc[t] = fmaf(w3_a, xs[64], fmaf(w3_b, xs[65], b_acc[t]));
+                    b_acc[t] = fmaf(w4_a, xs[96], fmaf(w4_b, xs[97], b_acc[t]));
+                }
+            }
+
+            #pragma unroll
+            for (int t = 0; t < B; ++t) acc[t] = fmaf(d, b_acc[t], acc[t]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int t = 0; t < B; ++t) {
+        #pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            acc[t] += __shfl_down_sync(0xFFFFFFFFu, acc[t], offset);
+        }
+        if (row_ptr != nullptr && l == 0u) {
+            const float  val  = acc[t] * scale;
+            const size_t oidx = static_cast<size_t>(t) * out_dim + row;
+            y[oidx] = accumulate ? (y[oidx] + val) : val;
+        }
+    }
+}
+
+// Strike #2: Fused HC up + SiLU + gated mix (Q8_0, 4 warps/block, 1 warp per i in 0..hidden_dim-1).
+__global__ void hc_up_gated_mix_q8_0_batch_kernel(
+    const uint8_t* __restrict__ d_hc_up_q8_0,
+    const float*   __restrict__ d_hc_norm_4x,
+    const float*   __restrict__ d_hc_down_strided,
+    float*         __restrict__ d_branch_in_out,
+    uint32_t hidden_dim,
+    uint32_t hc_count,
+    uint32_t down_stride,
+    float mix_scale
+) {
+    __shared__ float s_down[256];
+
+    const uint32_t t = blockIdx.y;
+    const float* down_t = d_hc_down_strided + static_cast<size_t>(t) * down_stride;
+    for (uint32_t k = threadIdx.x; k < 256u; k += blockDim.x) {
+        const float v = __ldg(down_t + k);
+        s_down[k] = v / (1.0f + expf(-v));
+    }
+    __syncthreads();
+
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t i       = blockIdx.x * 4u + warp_id;
+    if (i >= hidden_dim) return;
+
+    const size_t row_stride = 8u * 34u; // 256 / 32 = 8 Q8_0 blocks
+    const uint32_t b_blk = lane >> 2;   // 0..7 block index
+    const uint32_t q     = lane & 3u;   // 0..3 8-element slice inside block
+
+    float acc = 0.0f;
+    for (uint32_t s = 0; s < hc_count; ++s) {
+        const uint32_t out_row = s * hidden_dim + i;
+        const uint8_t* blk = d_hc_up_q8_0 + static_cast<size_t>(out_row) * row_stride + static_cast<size_t>(b_blk) * 34u;
+        const float    d_w = __half2float(__ldg(reinterpret_cast<const half*>(blk)));
+        const int32_t  w0  = load_q8_0_i32_safe(blk + 2u, q * 2u);
+        const int32_t  w1  = load_q8_0_i32_safe(blk + 2u, q * 2u + 1u);
+
+        const float* xs = s_down + b_blk * 32u + q * 8u;
+        float dot = 0.0f;
+        dot = fmaf(static_cast<float>(static_cast<int8_t>( w0        & 0xFF)), xs[0], dot);
+        dot = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 8)  & 0xFF)), xs[1], dot);
+        dot = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFF)), xs[2], dot);
+        dot = fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFF)), xs[3], dot);
+        dot = fmaf(static_cast<float>(static_cast<int8_t>( w1        & 0xFF)), xs[4], dot);
+        dot = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 8)  & 0xFF)), xs[5], dot);
+        dot = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFF)), xs[6], dot);
+        dot = fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFF)), xs[7], dot);
+
+        float up_s = warp_reduce_sum(d_w * dot);
+        if (lane == 0u) {
+            const float g  = 1.0f / (1.0f + expf(-up_s));
+            const float xn = __ldg(d_hc_norm_4x + (static_cast<size_t>(t) * hc_count + s) * hidden_dim + i);
+            acc = fmaf(xn, g, acc);
+        }
+    }
+
+    if (lane == 0u) {
+        d_branch_in_out[static_cast<size_t>(t) * hidden_dim + i] = acc * mix_scale;
+    }
+}
+
+// Strike #2: Fused shared-expert gate + up + SwiGLU (Q8_0 __dp4a, 1 output row per block).
+template <int B>
+__global__ void fused_gate_up_swiglu_q8_0_batch_kernel(
+    const uint8_t* __restrict__ d_gate_w,
+    const uint8_t* __restrict__ d_up_w,
+    const BlockQ8_1Dev* __restrict__ xq,
+    float* __restrict__ d_swiglu_out,
+    uint32_t in_dim,
+    uint32_t out_dim
+) {
+    const uint32_t row = blockIdx.x;
+    if (row >= out_dim) return;
+
+    const uint32_t n_blocks   = in_dim >> 5;
+    const size_t   row_stride = static_cast<size_t>(n_blocks) * 34u;
+    const uint8_t* g_row      = d_gate_w + static_cast<size_t>(row) * row_stride;
+    const uint8_t* u_row      = d_up_w   + static_cast<size_t>(row) * row_stride;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t grp  = lane >> 3;
+    const uint32_t sub  = lane & 7u;
+
+    float g_acc[B], u_acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) { g_acc[t] = 0.0f; u_acc[t] = 0.0f; }
+
+    for (uint32_t b = warp * 4u + grp; b < n_blocks; b += 16u) {
+        const uint8_t* gb = g_row + static_cast<size_t>(b) * 34u;
+        const uint8_t* ub = u_row + static_cast<size_t>(b) * 34u;
+        const float    gd = __half2float(__ldg(reinterpret_cast<const half*>(gb)));
+        const float    ud = __half2float(__ldg(reinterpret_cast<const half*>(ub)));
+        const int32_t  gw = load_q8_0_i32_safe(gb + 2u, sub);
+        const int32_t  uw = load_q8_0_i32_safe(ub + 2u, sub);
+
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const BlockQ8_1Dev* xb = xq + static_cast<size_t>(t) * n_blocks + b;
+            const int32_t       x4 = *reinterpret_cast<const int32_t*>(xb->qs + sub * 4u);
+            const float         xd = xb->d;
+            g_acc[t] = fmaf(gd * xd, static_cast<float>(__dp4a(gw, x4, 0)), g_acc[t]);
+            u_acc[t] = fmaf(ud * xd, static_cast<float>(__dp4a(uw, x4, 0)), u_acc[t]);
+        }
+    }
+
+    __shared__ float s_g[B][4];
+    __shared__ float s_u[B][4];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) {
+        g_acc[t] = warp_reduce_sum(g_acc[t]);
+        u_acc[t] = warp_reduce_sum(u_acc[t]);
+        if (lane == 0u) {
+            s_g[t][warp] = g_acc[t];
+            s_u[t][warp] = u_acc[t];
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float gv = s_g[t][0] + s_g[t][1] + s_g[t][2] + s_g[t][3];
+            const float uv = s_u[t][0] + s_u[t][1] + s_u[t][2] + s_u[t][3];
+            d_swiglu_out[static_cast<size_t>(t) * out_dim + row] = (gv / (1.0f + expf(-gv))) * uv;
+        }
+    }
+}
+
+// Strike #2: Graph-capturable QSA kernels reading start_pos from a 4-byte device pointer.
+__global__ void qsa_prep_qk_cache_dpos_kernel(
+    const float*    __restrict__ q_and_gate_batch,
+    const float*    __restrict__ k_batch,
+    const float*    __restrict__ v_batch,
+    const float*    __restrict__ q_norm_256,
+    const float*    __restrict__ k_norm_256,
+    half*           __restrict__ k_cache,
+    half*           __restrict__ v_cache,
+    float*          __restrict__ q_out_batch,
+    const uint32_t* __restrict__ d_start_pos,
+    uint32_t max_seq,
+    uint32_t rope_dim,
+    float rope_freq_base,
+    float eps,
+    bool rope_interleaved
+) {
+    const uint32_t t   = blockIdx.y;
+    const uint32_t pos = d_start_pos[0] + t;
+    if (pos >= max_seq) return;
+
+    const uint32_t b = blockIdx.x;
+    const uint32_t i = threadIdx.x;
+    if (i >= 256u) return;
+
+    __shared__ float s_vec[256];
+    __shared__ float s_red[8];
+
+    const bool     is_q = (b < 16u);
+    const uint32_t h    = is_q ? b : (b - 16u);
+
+    const float* qg_t = q_and_gate_batch + static_cast<size_t>(t) * 8192u;
+    const float* k_t  = k_batch          + static_cast<size_t>(t) * 512u;
+    const float* v_t  = v_batch          + static_cast<size_t>(t) * 512u;
+    float*       qo_t = q_out_batch      + static_cast<size_t>(t) * 4096u;
+
+    const float raw = is_q ? qg_t[h * 512u + i] : k_t[h * 256u + i];
+    float sq = warp_reduce_sum(raw * raw);
+    if ((i & 31u) == 0u) s_red[i >> 5] = sq;
+    __syncthreads();
+    if (i == 0u) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_red[w];
+        s_red[0] = rsqrtf(tot / 256.0f + eps);
+    }
+    __syncthreads();
+
+    s_vec[i] = raw * s_red[0] * (is_q ? q_norm_256[i] : k_norm_256[i]);
+    __syncthreads();
+
+    float val = s_vec[i];
+    if (i < rope_dim) {
+        if (rope_interleaved) {
+            const uint32_t pair = i >> 1;
+            const float    freq = 1.0f / powf(rope_freq_base, static_cast<float>(2 * pair) / static_cast<float>(rope_dim));
+            const float    ang  = static_cast<float>(pos) * freq;
+            const float    c    = cosf(ang);
+            const float    s    = sinf(ang);
+            const float    x0   = s_vec[pair * 2];
+            const float    x1   = s_vec[pair * 2 + 1];
+            val = ((i & 1u) == 0u) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        } else {
+            const uint32_t half_r = rope_dim / 2u;
+            const uint32_t pair   = (i < half_r) ? i : (i - half_r);
+            const float    freq   = 1.0f / powf(rope_freq_base, static_cast<float>(2 * pair) / static_cast<float>(rope_dim));
+            const float    ang    = static_cast<float>(pos) * freq;
+            const float    c      = cosf(ang);
+            const float    s      = sinf(ang);
+            val = (i < half_r) ? (s_vec[i] * c - s_vec[i + half_r] * s)
+                               : (s_vec[i] * c + s_vec[i - half_r] * s);
+        }
+    }
+
+    if (is_q) {
+        qo_t[h * 256u + i] = val;
+    } else {
+        const size_t slot = (static_cast<size_t>(pos) * 2u + h) * 256u + i;
+        k_cache[slot] = __float2half(val);
+        v_cache[slot] = __float2half(v_t[h * 256u + i]);
+    }
+}
+
+__global__ void qsa_attend_gated_dpos_kernel(
+    const float*    __restrict__ q_batch,
+    const float*    __restrict__ q_and_gate_batch,
+    const half*     __restrict__ k_cache,
+    const half*     __restrict__ v_cache,
+    float*          __restrict__ out_batch,
+    const uint32_t* __restrict__ d_start_pos,
+    uint32_t max_seq,
+    bool kv_mod
+) {
+    const uint32_t t       = blockIdx.y;
+    const uint32_t pos     = d_start_pos[0] + t;
+    const uint32_t seq_len = (pos + 1u <= max_seq) ? (pos + 1u) : max_seq;
+    const uint32_t h       = blockIdx.x;
+    const uint32_t i       = threadIdx.x;
+    const uint32_t kv      = kv_mod ? (h & 1u) : (h >> 3);
+
+    const float* q_t  = q_batch          + static_cast<size_t>(t) * 4096u;
+    const float* qg_t = q_and_gate_batch + static_cast<size_t>(t) * 8192u;
+    float*       o_t  = out_batch        + static_cast<size_t>(t) * 4096u;
+
+    const float q_i   = q_t[h * 256u + i];
+    const float scale = 1.0f / sqrtf(256.0f);
+
+    __shared__ float s_red[8];
+    __shared__ float s_score;
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    float o_acc = 0.0f;
+
+    for (uint32_t s = 0; s < seq_len; ++s) {
+        const size_t slot = (static_cast<size_t>(s) * 2u + kv) * 256u + i;
+        const float  k_i  = __half2float(k_cache[slot]);
+        const float  v_i  = __half2float(v_cache[slot]);
+
+        float dot = warp_reduce_sum(q_i * k_i);
+        if ((i & 31u) == 0u) s_red[i >> 5] = dot;
+        __syncthreads();
+        if (i == 0u) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += s_red[w];
+            s_score = tot * scale;
+        }
+        __syncthreads();
+
+        const float score = s_score;
+        const float m_new = (s == 0u) ? score : fmaxf(m_max, score);
+        const float alpha = (s == 0u) ? 0.0f  : expf(m_max - m_new);
+        const float p     = expf(score - m_new);
+        o_acc             = o_acc * alpha + p * v_i;
+        l_sum             = l_sum * alpha + p;
+        m_max             = m_new;
+    }
+
+    const float g     = qg_t[h * 512u + 256u + i];
+    const float sig_g = 1.0f / (1.0f + expf(-g));
+    o_t[h * 256u + i] = (o_acc / (l_sum + 1e-9f)) * sig_g;
+}
+
 template <int B>
 void launch_matvec_batch_t(
     const void* d_weight, ggml_type wtype, const float* d_x, float* d_y,
@@ -630,16 +1159,35 @@ void launch_matvec_batch_t(
                 static_cast<const __nv_bfloat16*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
             break;
         case GGML_TYPE_Q8_0:
-            matvec_q8_0_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
-                static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
+            if (g_d_q8_1_act != nullptr && (in_dim % 32u == 0u) && in_dim >= 256u && in_dim <= 8192u) {
+                dim3 qgrid(in_dim >> 5, static_cast<uint32_t>(B));
+                quantize_f32_to_q8_1_batch_kernel<<<qgrid, 32u, 0, stream>>>(
+                    d_x, g_d_q8_1_act, in_dim, in_stride);
+                if (out_dim <= 512u && in_dim >= 1024u) {
+                    matvec_q8_0_dp4a_widek_kernel<B><<<out_dim, 128u, 0, stream>>>(
+                        static_cast<const uint8_t*>(d_weight), g_d_q8_1_act, d_y, in_dim, out_dim, scale, accumulate);
+                } else {
+                    matvec_q8_0_dp4a_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
+                        static_cast<const uint8_t*>(d_weight), g_d_q8_1_act, d_y, in_dim, out_dim, scale, accumulate);
+                }
+            } else {
+                matvec_q8_0_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
+                    static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
+            }
             break;
         case GGML_TYPE_Q4_K:
             matvec_q4_K_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
                 static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
             break;
         case GGML_TYPE_Q6_K:
-            matvec_q6_K_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
-                static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
+            if ((in_dim % 256u == 0u) && in_dim >= 256u) {
+                const uint32_t grid_hw = (out_dim + 7u) / 8u;
+                matvec_q6_K_vec_batch_kernel<B><<<grid_hw, 128u, 0, stream>>>(
+                    static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
+            } else {
+                matvec_q6_K_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
+                    static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
+            }
             break;
         case GGML_TYPE_IQ4_XS:
             matvec_iq4_xs_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
@@ -1657,6 +2205,9 @@ void gpu_init_iq3s_grid() {
 
     cudaMemcpyToSymbol(c_iq3s_grid, h_grid, sizeof(h_grid));
     cudaMemcpyToSymbol(c_iq3s_d_mul, &d_mul, sizeof(float));
+    if (!g_d_q8_1_act) {
+        cudaMalloc(&g_d_q8_1_act, static_cast<size_t>(4u * 256u) * sizeof(BlockQ8_1Dev));
+    }
     initialized = true;
 }
 
@@ -1889,6 +2440,117 @@ void gpu_static_hot_moe_iq3s_q4k_fused(
         ffn_dim,
         top_k
     );
+}
+
+void gpu_hc_up_gated_mix_batch(
+    const void*  d_hc_up_weight,
+    ggml_type    wtype,
+    const float* d_hc_norm_4x,
+    const float* d_hc_down_strided,
+    float*       d_branch_in_out,
+    uint32_t     hidden_dim,
+    uint32_t     hc_count,
+    uint32_t     down_stride,
+    uint32_t     batch_n,
+    float        mix_scale,
+    cudaStream_t stream
+) {
+    if (wtype == GGML_TYPE_Q8_0 && hc_count == 4u && batch_n >= 1u && batch_n <= 4u) {
+        dim3 grid((hidden_dim + 3u) / 4u, batch_n);
+        hc_up_gated_mix_q8_0_batch_kernel<<<grid, 128u, 0, stream>>>(
+            static_cast<const uint8_t*>(d_hc_up_weight),
+            d_hc_norm_4x, d_hc_down_strided, d_branch_in_out,
+            hidden_dim, hc_count, down_stride, mix_scale
+        );
+        return;
+    }
+    throw std::runtime_error("gpu_hc_up_gated_mix_batch fallback not supported for this dtype/shape");
+}
+
+void gpu_fused_gate_up_swiglu_batch(
+    const void*  d_gate_w, ggml_type gtype,
+    const void*  d_up_w,   ggml_type utype,
+    const float* d_x_batch,
+    float*       d_swiglu_out,
+    uint32_t     in_dim,
+    uint32_t     out_dim,
+    uint32_t     batch_n,
+    cudaStream_t stream
+) {
+    if (gtype == GGML_TYPE_Q8_0 && utype == GGML_TYPE_Q8_0 && g_d_q8_1_act != nullptr &&
+        (in_dim % 32u == 0u) && in_dim <= 8192u && batch_n >= 1u && batch_n <= 4u) {
+        dim3 qgrid(in_dim >> 5, batch_n);
+        quantize_f32_to_q8_1_batch_kernel<<<qgrid, 32u, 0, stream>>>(
+            d_x_batch, g_d_q8_1_act, in_dim, in_dim);
+        switch (batch_n) {
+            case 1: fused_gate_up_swiglu_q8_0_batch_kernel<1><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), g_d_q8_1_act, d_swiglu_out, in_dim, out_dim); break;
+            case 2: fused_gate_up_swiglu_q8_0_batch_kernel<2><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), g_d_q8_1_act, d_swiglu_out, in_dim, out_dim); break;
+            case 3: fused_gate_up_swiglu_q8_0_batch_kernel<3><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), g_d_q8_1_act, d_swiglu_out, in_dim, out_dim); break;
+            case 4: fused_gate_up_swiglu_q8_0_batch_kernel<4><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), g_d_q8_1_act, d_swiglu_out, in_dim, out_dim); break;
+        }
+        return;
+    }
+    throw std::runtime_error("gpu_fused_gate_up_swiglu_batch fallback not supported for this dtype/shape");
+}
+
+void gpu_qsa_decode_batch_dpos(
+    const float*    d_q_and_gate_batch,
+    const float*    d_k_batch,
+    const float*    d_v_batch,
+    const float*    d_q_norm_256,
+    const float*    d_k_norm_256,
+    half*           d_k_cache,
+    half*           d_v_cache,
+    float*          d_q_tmp_4096,
+    float*          d_out_batch,
+    const uint32_t* d_start_pos,
+    uint32_t        batch_n,
+    uint32_t        max_seq,
+    uint32_t        rope_dim,
+    float           rope_freq_base,
+    float           eps,
+    bool            rope_interleaved,
+    bool            kv_mod,
+    cudaStream_t    stream
+) {
+    if (batch_n == 0u) return;
+    dim3 g_prep(18u, batch_n);
+    qsa_prep_qk_cache_dpos_kernel<<<g_prep, 256u, 0, stream>>>(
+        d_q_and_gate_batch, d_k_batch, d_v_batch, d_q_norm_256, d_k_norm_256,
+        d_k_cache, d_v_cache, d_q_tmp_4096, d_start_pos, max_seq,
+        rope_dim, rope_freq_base, eps, rope_interleaved
+    );
+    dim3 g_att(16u, batch_n);
+    qsa_attend_gated_dpos_kernel<<<g_att, 256u, 0, stream>>>(
+        d_q_tmp_4096, d_q_and_gate_batch, d_k_cache, d_v_cache,
+        d_out_batch, d_start_pos, max_seq, kv_mod
+    );
+}
+
+void gpu_selftest_q8_0_ref_batch(
+    const void* d_weight, const float* d_x, float* d_y,
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch_n, float scale, cudaStream_t stream
+) {
+    const uint32_t grid = (out_dim + 3u) / 4u;
+    switch (batch_n) {
+        case 1: matvec_q8_0_batch_kernel<1><<<grid, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_dim, out_dim, scale, false); break;
+        case 2: matvec_q8_0_batch_kernel<2><<<grid, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_dim, out_dim, scale, false); break;
+        case 3: matvec_q8_0_batch_kernel<3><<<grid, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_dim, out_dim, scale, false); break;
+        case 4: matvec_q8_0_batch_kernel<4><<<grid, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_dim, out_dim, scale, false); break;
+    }
+}
+
+void gpu_selftest_q6_K_ref_batch(
+    const void* d_weight, const float* d_x, float* d_y,
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch_n, float scale, cudaStream_t stream
+) {
+    const uint32_t grid = (out_dim + 3u) / 4u;
+    switch (batch_n) {
+        case 1: matvec_q6_K_batch_kernel<1><<<grid, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_dim, out_dim, scale, false); break;
+        case 2: matvec_q6_K_batch_kernel<2><<<grid, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_dim, out_dim, scale, false); break;
+        case 3: matvec_q6_K_batch_kernel<3><<<grid, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_dim, out_dim, scale, false); break;
+        case 4: matvec_q6_K_batch_kernel<4><<<grid, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_dim, out_dim, scale, false); break;
+    }
 }
 
 } // namespace qwen4

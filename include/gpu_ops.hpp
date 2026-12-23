@@ -435,4 +435,63 @@ void gpu_static_hot_moe_iq3s_q4k_fused(
     cudaStream_t   stream
 );
 
+// Strike #2: Fused HC up + SiLU + gated mix (replaces 3-kernel chain)
+void gpu_hc_up_gated_mix_batch(
+    const void*  d_hc_up_weight,
+    ggml_type    wtype,
+    const float* d_hc_norm_4x,       // [batch_n * hc_count * hidden_dim]
+    const float* d_hc_down_strided,  // [batch_n * down_stride], first 256 floats pre-SiLU
+    float*       d_branch_in_out,    // [batch_n * hidden_dim]
+    uint32_t     hidden_dim,         // 2048
+    uint32_t     hc_count,           // 4
+    uint32_t     down_stride,        // 260 (or 256 for output HC)
+    uint32_t     batch_n,            // 1..4
+    float        mix_scale,
+    cudaStream_t stream
+);
+
+// Strike #2: Fused shared-expert gate + up + SwiGLU (replaces 3-kernel chain)
+void gpu_fused_gate_up_swiglu_batch(
+    const void*  d_gate_w, ggml_type gtype,
+    const void*  d_up_w,   ggml_type utype,
+    const float* d_x_batch,      // [batch_n * in_dim]
+    float*       d_swiglu_out,   // [batch_n * out_dim]
+    uint32_t     in_dim,         // 2048
+    uint32_t     out_dim,        // 512
+    uint32_t     batch_n,        // 1..4
+    cudaStream_t stream
+);
+
+// Strike #2: Graphed QSA decode batch reading start_pos from a 4-byte device pointer
+void gpu_qsa_decode_batch_dpos(
+    const float*    d_q_and_gate_batch, // [batch_n * 8192]
+    const float*    d_k_batch,          // [batch_n * 512]
+    const float*    d_v_batch,          // [batch_n * 512]
+    const float*    d_q_norm_256,
+    const float*    d_k_norm_256,
+    half*           d_k_cache,
+    half*           d_v_cache,
+    float*          d_q_tmp_4096,       // scratch [4096]
+    float*          d_out_batch,        // [batch_n * 4096]
+    const uint32_t* d_start_pos,        // 4-byte device pointer holding start_pos
+    uint32_t        batch_n,            // 1..4
+    uint32_t        max_seq,
+    uint32_t        rope_dim,
+    float           rope_freq_base,
+    float           eps,
+    bool            rope_interleaved,
+    bool            kv_mod,
+    cudaStream_t    stream
+);
+
+// Strike #2: Reference Q8_0 / Q6_K launchers for startup self-tests
+void gpu_selftest_q8_0_ref_batch(
+    const void* d_weight, const float* d_x, float* d_y,
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch_n, float scale, cudaStream_t stream
+);
+void gpu_selftest_q6_K_ref_batch(
+    const void* d_weight, const float* d_x, float* d_y,
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch_n, float scale, cudaStream_t stream
+);
+
 } // namespace qwen4

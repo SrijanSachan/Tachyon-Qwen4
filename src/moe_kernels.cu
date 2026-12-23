@@ -645,8 +645,8 @@ struct BlockQ6KDev {
 };
 static_assert(sizeof(BlockQ6KDev) == 210, "BlockQ6KDev must be 210 bytes");
 
-// 4 warps/block (128 threads), 1 warp per shortlisted vocab row.
-// Coalesced 32-byte ql/qh reads and 128-byte L1-cached activation reads.
+// Strike #2: 8 half-warps/block (128 threads), 16 threads per shortlisted vocab row.
+// Shared-memory activation tile + alignment-safe uint16_t __ldg loads (210-byte blocks are 2-byte aligned).
 // Unused dynamic context slots (row_id < 0) emit -1e30f with zero weight traffic.
 __global__ void matvec_q6_K_indexed_rows_kernel(
     const uint8_t* __restrict__ d_weight,
@@ -657,66 +657,82 @@ __global__ void matvec_q6_K_indexed_rows_kernel(
     uint32_t                    in_dim,
     uint32_t                    n_rows
 ) {
-    const uint32_t warp_id = threadIdx.x >> 5;
-    const uint32_t lane    = threadIdx.x & 31u;
-    const uint32_t out_idx = blockIdx.x * 4u + warp_id;
-    if (out_idx >= n_rows) {
-        return;
+    __shared__ float s_x[256];
+
+    const uint32_t hw_id   = threadIdx.x >> 4;   // 0..7 half-warps per block
+    const uint32_t l       = threadIdx.x & 15u;  // 0..15 lane inside half-warp
+    const uint32_t out_idx = blockIdx.x * 8u + hw_id;
+    const bool     active  = (out_idx < n_rows);
+    const int32_t  row_id  = active ? __ldg(d_row_ids + out_idx) : -1;
+
+    if (active && row_id < 0) {
+        if (l == 0u) d_y[out_idx] = -1.0e30f;
     }
 
-    const int32_t row_id = __ldg(d_row_ids + out_idx);
-    if (row_id < 0) {
-        if (lane == 0u) {
-            d_y[out_idx] = -1.0e30f;
-        }
-        return;
-    }
-
-    const uint8_t* row_ptr  = d_weight + static_cast<size_t>(row_id) * row_stride_bytes;
+    const uint8_t* row_ptr  = (row_id >= 0) ? (d_weight + static_cast<size_t>(row_id) * row_stride_bytes) : nullptr;
     const uint32_t n_blocks = in_dim >> 8;
-    const uint32_t is       = lane >> 4;
+    const uint32_t is       = l >> 3;  // 0 for l=0..7, 1 for l=8..15 (each scale covers 16 elems)
     float          sum      = 0.0f;
 
     for (uint32_t b = 0u; b < n_blocks; ++b) {
-        const auto*  blk = reinterpret_cast<const BlockQ6KDev*>(row_ptr + static_cast<size_t>(b) * sizeof(BlockQ6KDev));
-        const float  d   = __half2float(*reinterpret_cast<const __half*>(&blk->d));
-        const float* xb  = d_x + static_cast<size_t>(b) * 256u;
+        const float* xb = d_x + static_cast<size_t>(b) * 256u;
+        s_x[threadIdx.x]        = xb[threadIdx.x];
+        s_x[threadIdx.x + 128u] = xb[threadIdx.x + 128u];
+        __syncthreads();
 
-        float blk_sum = 0.0f;
-        #pragma unroll
-        for (uint32_t half_idx = 0u; half_idx < 2u; ++half_idx) {
-            const uint8_t* ql = blk->ql     + half_idx * 64u;
-            const uint8_t* qh = blk->qh     + half_idx * 32u;
-            const int8_t*  sc = blk->scales + half_idx * 8u;
-            const float*   xn = xb          + half_idx * 128u;
+        if (row_ptr != nullptr) {
+            const auto* blk = reinterpret_cast<const BlockQ6KDev*>(row_ptr + static_cast<size_t>(b) * sizeof(BlockQ6KDev));
+            const float d   = __half2float(*reinterpret_cast<const __half*>(&blk->d));
 
-            const uint8_t ql0 = __ldg(ql + lane);
-            const uint8_t ql1 = __ldg(ql + lane + 32u);
-            const uint8_t qh0 = __ldg(qh + lane);
+            float blk_sum = 0.0f;
+            #pragma unroll
+            for (uint32_t half_idx = 0u; half_idx < 2u; ++half_idx) {
+                const uint8_t* ql = blk->ql     + half_idx * 64u;
+                const uint8_t* qh = blk->qh     + half_idx * 32u;
+                const int8_t*  sc = blk->scales + half_idx * 8u;
+                const float*   xs = s_x         + half_idx * 128u;
 
-            const int q1 = static_cast<int>((ql0 & 0x0Fu) | ((qh0 & 0x03u) << 4)) - 32;
-            const int q2 = static_cast<int>((ql1 & 0x0Fu) | (((qh0 >> 2) & 0x03u) << 4)) - 32;
-            const int q3 = static_cast<int>((ql0 >> 4)    | (((qh0 >> 4) & 0x03u) << 4)) - 32;
-            const int q4 = static_cast<int>((ql1 >> 4)    | (((qh0 >> 6) & 0x03u) << 4)) - 32;
+                const uint16_t ql0_16 = __ldg(reinterpret_cast<const uint16_t*>(ql + 2u * l));
+                const uint16_t ql1_16 = __ldg(reinterpret_cast<const uint16_t*>(ql + 32u + 2u * l));
+                const uint16_t qh0_16 = __ldg(reinterpret_cast<const uint16_t*>(qh + 2u * l));
 
-            const float s0 = static_cast<float>(__ldg(sc + is + 0u));
-            const float s2 = static_cast<float>(__ldg(sc + is + 2u));
-            const float s4 = static_cast<float>(__ldg(sc + is + 4u));
-            const float s6 = static_cast<float>(__ldg(sc + is + 6u));
+                const float s0 = static_cast<float>(__ldg(sc + is + 0u));
+                const float s2 = static_cast<float>(__ldg(sc + is + 2u));
+                const float s4 = static_cast<float>(__ldg(sc + is + 4u));
+                const float s6 = static_cast<float>(__ldg(sc + is + 6u));
 
-            blk_sum = fmaf(s0 * static_cast<float>(q1), xn[lane],        blk_sum);
-            blk_sum = fmaf(s2 * static_cast<float>(q2), xn[lane + 32u],  blk_sum);
-            blk_sum = fmaf(s4 * static_cast<float>(q3), xn[lane + 64u],  blk_sum);
-            blk_sum = fmaf(s6 * static_cast<float>(q4), xn[lane + 96u],  blk_sum);
+                const uint32_t ql0_a = ql0_16 & 0xFFu;
+                const uint32_t ql1_a = ql1_16 & 0xFFu;
+                const uint32_t qh0_a = qh0_16 & 0xFFu;
+                const int q1_a = static_cast<int>((ql0_a & 0x0Fu) | ((qh0_a & 0x03u) << 4)) - 32;
+                const int q2_a = static_cast<int>((ql1_a & 0x0Fu) | (((qh0_a >> 2) & 0x03u) << 4)) - 32;
+                const int q3_a = static_cast<int>((ql0_a >> 4)    | (((qh0_a >> 4) & 0x03u) << 4)) - 32;
+                const int q4_a = static_cast<int>((ql1_a >> 4)    | (((qh0_a >> 6) & 0x03u) << 4)) - 32;
+
+                const uint32_t ql0_b = ql0_16 >> 8;
+                const uint32_t ql1_b = ql1_16 >> 8;
+                const uint32_t qh0_b = qh0_16 >> 8;
+                const int q1_b = static_cast<int>((ql0_b & 0x0Fu) | ((qh0_b & 0x03u) << 4)) - 32;
+                const int q2_b = static_cast<int>((ql1_b & 0x0Fu) | (((qh0_b >> 2) & 0x03u) << 4)) - 32;
+                const int q3_b = static_cast<int>((ql0_b >> 4)    | (((qh0_b >> 4) & 0x03u) << 4)) - 32;
+                const int q4_b = static_cast<int>((ql1_b >> 4)    | (((qh0_b >> 6) & 0x03u) << 4)) - 32;
+
+                const uint32_t base = 2u * l;
+                blk_sum = fmaf(s0, fmaf(static_cast<float>(q1_a), xs[base],       static_cast<float>(q1_b) * xs[base + 1u]),  blk_sum);
+                blk_sum = fmaf(s2, fmaf(static_cast<float>(q2_a), xs[base + 32u], static_cast<float>(q2_b) * xs[base + 33u]), blk_sum);
+                blk_sum = fmaf(s4, fmaf(static_cast<float>(q3_a), xs[base + 64u], static_cast<float>(q3_b) * xs[base + 65u]), blk_sum);
+                blk_sum = fmaf(s6, fmaf(static_cast<float>(q4_a), xs[base + 96u], static_cast<float>(q4_b) * xs[base + 97u]), blk_sum);
+            }
+            sum = fmaf(d, blk_sum, sum);
         }
-        sum = fmaf(d, blk_sum, sum);
+        __syncthreads();
     }
 
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
+    for (int offset = 8; offset > 0; offset >>= 1) {
         sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
     }
-    if (lane == 0u) {
+    if (row_ptr != nullptr && l == 0u) {
         d_y[out_idx] = sum;
     }
 }
@@ -937,9 +953,9 @@ void gpu_matvec_q6_K_indexed_rows(
     cudaStream_t   stream
 ) {
     if (n_rows == 0u) return;
-    constexpr uint32_t kWarpsPerBlock = 4u;
-    const uint32_t     grid           = (n_rows + kWarpsPerBlock - 1u) / kWarpsPerBlock;
-    matvec_q6_K_indexed_rows_kernel<<<grid, kWarpsPerBlock * 32u, 0, stream>>>(
+    constexpr uint32_t kRowsPerBlock = 8u;
+    const uint32_t     grid          = (n_rows + kRowsPerBlock - 1u) / kRowsPerBlock;
+    matvec_q6_K_indexed_rows_kernel<<<grid, 128u, 0, stream>>>(
         static_cast<const uint8_t*>(d_weight_q6_K),
         row_stride_bytes,
         d_row_ids,

@@ -162,6 +162,7 @@ public:
     void     clear_static_hot_cache();
     [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_; }
     float    self_test_static_hot_expert();
+    void     self_test_strike2_kernels();
 
 private:
     struct LayerWeights {
@@ -460,6 +461,7 @@ private:
     float*   d_static_hot_in_       = nullptr;
     float*   d_static_hot_tmp_      = nullptr;
     float*   d_static_hot_out_      = nullptr;
+    uint32_t* d_cur_pos_            = nullptr;
 };
 
 } // namespace qwen4
