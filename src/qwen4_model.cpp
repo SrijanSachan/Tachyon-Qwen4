@@ -802,6 +802,10 @@ ForwardStats Qwen4Model::forward_token(int32_t token_id, uint32_t pos, const Sam
 // ============================================================================
 
 void Qwen4Model::clear_static_hot_cache() {
+    if (static_hot_count_ > 0u) {
+        destroy_cuda_graphs();
+    }
+    free_dev(d_static_hot_slot_);
     free_dev(d_static_hot_gate_);
     free_dev(d_static_hot_up_);
     free_dev(d_static_hot_down_);
@@ -893,12 +897,13 @@ uint32_t Qwen4Model::build_static_iq3s_hot_cache(uint32_t max_budget_mib, uint32
     });
 
     const uint32_t n_slots = static_cast<uint32_t>(std::min<size_t>(max_slots, entries.size()));
-    alloc_dev(d_static_hot_gate_, static_cast<size_t>(n_slots) * gate_b, "d_static_hot_gate");
-    alloc_dev(d_static_hot_up_,   static_cast<size_t>(n_slots) * up_b,   "d_static_hot_up");
-    alloc_dev(d_static_hot_down_, static_cast<size_t>(n_slots) * down_b, "d_static_hot_down");
-    alloc_dev(d_static_hot_in_,   static_cast<size_t>(kMaxVerifyBatch) * cfg_.hidden_dim,       "d_static_hot_in");
-    alloc_dev(d_static_hot_tmp_,  static_cast<size_t>(kMaxVerifyBatch) * cfg_.ffn_dim * 2u,     "d_static_hot_tmp");
-    alloc_dev(d_static_hot_out_,  static_cast<size_t>(kMaxVerifyBatch) * cfg_.hidden_dim,       "d_static_hot_out");
+    alloc_dev(d_static_hot_slot_, static_cast<size_t>(kHotLayerLimit) * 256u,                  "d_static_hot_slot");
+    alloc_dev(d_static_hot_gate_, static_cast<size_t>(n_slots) * gate_b,                       "d_static_hot_gate");
+    alloc_dev(d_static_hot_up_,   static_cast<size_t>(n_slots) * up_b,                         "d_static_hot_up");
+    alloc_dev(d_static_hot_down_, static_cast<size_t>(n_slots) * down_b,                       "d_static_hot_down");
+    alloc_dev(d_static_hot_in_,   static_cast<size_t>(kMaxVerifyBatch) * cfg_.hidden_dim,      "d_static_hot_in");
+    alloc_dev(d_static_hot_tmp_,  static_cast<size_t>(kMaxVerifyBatch) * cfg_.top_k * cfg_.ffn_dim, "d_static_hot_tmp");
+    alloc_dev(d_static_hot_out_,  static_cast<size_t>(kMaxVerifyBatch) * cfg_.hidden_dim,      "d_static_hot_out");
 
     for (uint32_t s = 0; s < n_slots; ++s) {
         const auto& e  = entries[s];
@@ -911,7 +916,16 @@ uint32_t Qwen4Model::build_static_iq3s_hot_cache(uint32_t max_budget_mib, uint32
         check_cuda_m(cudaMemcpyAsync(d_static_hot_down_ + static_cast<size_t>(s) * down_b, src_d, down_b, cudaMemcpyHostToDevice, stream_), "H2D static hot down");
         static_hot_slot_[e.layer][e.eid] = static_cast<int32_t>(s);
     }
+    check_cuda_m(
+        cudaMemcpyAsync(d_static_hot_slot_, static_hot_slot_.data(),
+                        static_cast<size_t>(kHotLayerLimit) * 256u * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_),
+        "H2D d_static_hot_slot"
+    );
     check_cuda_m(cudaStreamSynchronize(stream_), "sync build_static_iq3s_hot_cache");
+
+    // Ensure verify_graphs_ re-capture shexp[l] with the 2 fused hot-MoE kernels baked in.
+    destroy_cuda_graphs();
 
     static_hot_count_      = n_slots;
     static_hot_gate_bytes_ = gate_b;
@@ -1480,6 +1494,16 @@ void Qwen4Model::forward_verify_batch(
             gpu_swiglu_inplace(d_batch_ffn_gate_, d_batch_ffn_up_, n_tokens * F, stream_);
             gpu_matvec_batch(lw.ffn_down_shexp->data,     lw.ffn_down_shexp->dtype,     d_batch_ffn_gate_,  d_batch_gpu_moe_out_,  F, H, n_tokens, 1.0f, false, stream_);
             gpu_scale_by_sigmoid_scalar_batch(d_batch_gpu_moe_out_, d_batch_shexp_gate_s_, H, n_tokens, stream_);
+            if (l < kHotLayerLimit && static_hot_count_ > 0u) {
+                gpu_static_hot_moe_iq3s_q4k_fused(
+                    d_static_hot_gate_, d_static_hot_up_, d_static_hot_down_,
+                    static_hot_gate_bytes_, static_hot_up_bytes_, static_hot_down_bytes_,
+                    d_static_hot_slot_ + static_cast<size_t>(l) * 256u,
+                    d_batch_topk_idx_, d_batch_topk_wt_,
+                    d_batch_branch_in_, d_static_hot_tmp_, d_batch_gpu_moe_out_,
+                    H, F, cfg_.top_k, n_tokens, stream_
+                );
+            }
         };
         if (use_graphs) capture_or_launch(gset->shexp[l], stream_, emit_shexp);
         else emit_shexp();
@@ -1508,88 +1532,23 @@ void Qwen4Model::forward_verify_batch(
         }
 
         if (use_static_hot) {
-            struct StaticHotTask {
-                int32_t  slot  = -1;
-                int32_t  eid   = -1;
-                uint32_t count = 0;
-                uint32_t tok[kMaxVerifyBatch]{};
-                float    wt[kMaxVerifyBatch]{};
-            };
-
-            StaticHotTask hot_tasks[kMaxVerifyBatch * 8]{};
-            uint32_t      num_hot_tasks = 0;
-
+            // ZERO eager GPU launches here — all hot experts run inside graph.shexp[l] on device.
             for (uint32_t t = 0; t < n_tokens; ++t) {
                 for (uint32_t k = 0; k < cfg_.top_k; ++k) {
                     const uint32_t ev  = t * cfg_.top_k + k;
                     const int32_t  eid = h_batch_topk_idx_[ev];
-                    const float    wt  = h_batch_topk_wt_[ev];
-
                     if (eid < 0 || eid >= static_cast<int32_t>(cfg_.num_experts)) {
                         cold_idx_buf[ev] = -1;
                         continue;
                     }
-
-                    const int32_t slot = static_hot_slot_[l][static_cast<size_t>(eid)];
-                    if (slot >= 0) {
+                    if (static_hot_slot_[l][static_cast<size_t>(eid)] >= 0) {
                         cold_idx_buf[ev] = -1;
                         ++hot_evals_layer;
-
-                        uint32_t found = num_hot_tasks;
-                        for (uint32_t hi = 0; hi < num_hot_tasks; ++hi) {
-                            if (hot_tasks[hi].eid == eid) { found = hi; break; }
-                        }
-                        if (found == num_hot_tasks) {
-                            hot_tasks[found].slot  = slot;
-                            hot_tasks[found].eid   = eid;
-                            hot_tasks[found].count = 0;
-                            ++num_hot_tasks;
-                        }
-                        StaticHotTask& ht = hot_tasks[found];
-                        if (ht.count < kMaxVerifyBatch) {
-                            ht.tok[ht.count] = t;
-                            ht.wt[ht.count]  = wt;
-                            ++ht.count;
-                        }
                     } else {
                         cold_idx_buf[ev] = eid;
                         ++cold_evals_layer;
                     }
                 }
-            }
-
-            for (uint32_t hi = 0; hi < num_hot_tasks; ++hi) {
-                const StaticHotTask& ht    = hot_tasks[hi];
-                const uint8_t*       g_ptr = d_static_hot_gate_ + static_cast<size_t>(ht.slot) * static_hot_gate_bytes_;
-                const uint8_t*       u_ptr = d_static_hot_up_   + static_cast<size_t>(ht.slot) * static_hot_up_bytes_;
-                const uint8_t*       d_ptr = d_static_hot_down_ + static_cast<size_t>(ht.slot) * static_hot_down_bytes_;
-                const uint32_t       m     = ht.count;
-                if (m == 1) {
-                    const uint32_t t = ht.tok[0];
-                    gpu_matvec(g_ptr, GGML_TYPE_IQ3_S, d_batch_branch_in_ + static_cast<size_t>(t) * H, d_static_hot_tmp_,     H, F, 1.0f, false, stream_);
-                    gpu_matvec(u_ptr, GGML_TYPE_IQ3_S, d_batch_branch_in_ + static_cast<size_t>(t) * H, d_static_hot_tmp_ + F, H, F, 1.0f, false, stream_);
-                    gpu_swiglu_inplace(d_static_hot_tmp_, d_static_hot_tmp_ + F, F, stream_);
-                    gpu_matvec(d_ptr, GGML_TYPE_Q4_K,  d_static_hot_tmp_, d_batch_gpu_moe_out_ + static_cast<size_t>(t) * H, F, H, ht.wt[0], true, stream_);
-                } else {
-                    float* d_up_tmp = d_static_hot_tmp_ + static_cast<size_t>(kMaxVerifyBatch) * F;
-                    gpu_gather_rows(
-                        d_batch_branch_in_, d_static_hot_in_, H, m,
-                        ht.tok[0], ht.tok[1], (m > 2 ? ht.tok[2] : 0u), (m > 3 ? ht.tok[3] : 0u), stream_
-                    );
-                    gpu_matvec_batch(g_ptr, GGML_TYPE_IQ3_S, d_static_hot_in_, d_static_hot_tmp_, H, F, m, 1.0f, false, stream_);
-                    gpu_matvec_batch(u_ptr, GGML_TYPE_IQ3_S, d_static_hot_in_, d_up_tmp,          H, F, m, 1.0f, false, stream_);
-                    gpu_swiglu_inplace(d_static_hot_tmp_, d_up_tmp, m * F, stream_);
-                    gpu_matvec_batch(d_ptr, GGML_TYPE_Q4_K,  d_static_hot_tmp_, d_static_hot_out_, F, H, m, 1.0f, false, stream_);
-                    gpu_scatter_weighted_add(
-                        d_static_hot_out_, d_batch_gpu_moe_out_, H, m,
-                        ht.tok[0], ht.tok[1], (m > 2 ? ht.tok[2] : 0u), (m > 3 ? ht.tok[3] : 0u),
-                        ht.wt[0],  ht.wt[1],  (m > 2 ? ht.wt[2] : 0.0f), (m > 3 ? ht.wt[3] : 0.0f), stream_
-                    );
-                }
-            }
-
-            if (num_hot_tasks > 0) {
-                (void)cudaStreamQuery(stream_);
             }
         } else if (use_hot_cache) {
             struct HotTask {

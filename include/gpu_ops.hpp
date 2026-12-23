@@ -412,4 +412,27 @@ void gpu_matvec_q6_K_indexed_rows(
     cudaStream_t   stream
 );
 
+// Strike #1B: Graph-capturable 2-kernel fused static hot MoE (IQ3_S gate/up + Q4_K down)
+// Reads d_topk_idx / d_topk_wt directly on device, skips cold slots (d_layer_hot_slot[eid] < 0),
+// and deterministically accumulates weighted outputs into d_gpu_moe_out_inout (on top of shexp).
+void gpu_static_hot_moe_iq3s_q4k_fused(
+    const void*    d_hot_gate_iq3s,
+    const void*    d_hot_up_iq3s,
+    const void*    d_hot_down_q4k,
+    size_t         gate_expert_bytes,
+    size_t         up_expert_bytes,
+    size_t         down_expert_bytes,
+    const int32_t* d_layer_hot_slot_256,
+    const int32_t* d_topk_idx,          // [batch_n * top_k]
+    const float*   d_topk_wt,           // [batch_n * top_k]
+    const float*   d_branch_in,         // [batch_n * hidden_dim]
+    float*         d_swiglu_tmp,        // [batch_n * top_k * ffn_dim]
+    float*         d_gpu_moe_out_inout, // [batch_n * hidden_dim] (accumulates += onto shexp)
+    uint32_t       hidden_dim,          // 2048
+    uint32_t       ffn_dim,             // 512
+    uint32_t       top_k,               // 8
+    uint32_t       batch_n,             // 1..4
+    cudaStream_t   stream
+);
+
 } // namespace qwen4

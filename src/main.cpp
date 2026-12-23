@@ -469,7 +469,7 @@ int main(int argc, char** argv) {
 
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
-            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(480u, 1150u);
+            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(384u, 1150u);
             if (loaded_hot > 0u) {
                 const float hot_err = model.self_test_static_hot_expert();
                 std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -565,7 +565,7 @@ int main(int argc, char** argv) {
 
                             if (model.static_hot_expert_count() == 0u) {
                                 model.save_hot_freq_file(hot_freq_path);
-                                const uint32_t built = model.build_static_iq3s_hot_cache(480u, 1150u);
+                                const uint32_t built = model.build_static_iq3s_hot_cache(384u, 1150u);
                                 if (built > 0u) {
                                     const float hot_err = model.self_test_static_hot_expert();
                                     std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -573,7 +573,7 @@ int main(int argc, char** argv) {
                                     const auto rh = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
                                     const double h_other = rh.avg_verify_ms - (rh.avg_stage_ms + rh.avg_cpu_moe_ms + rh.avg_lm_sync_ms + rh.avg_mtp_ref_ms);
                                     const double rh_hot_l023 = rh.hot_hit_pct * (40.0 / 24.0);
-                                    std::printf("  [Hot480 Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                    std::printf("  [Hot384 Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                                                 rh.tok_s, rh.tok_s / std::max(r0.tok_s, 1e-6),
                                                 rh.accept_rate, rh.avg_emitted, rh.avg_draft_k, rh.suffix_pct, rh.avg_uniq_exps, rh_hot_l023,
                                                 rh.avg_draft_ms, rh.avg_verify_ms,
@@ -582,7 +582,7 @@ int main(int argc, char** argv) {
                                     const auto rhs = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
                                     const double hs_other = rhs.avg_verify_ms - (rhs.avg_stage_ms + rhs.avg_cpu_moe_ms + rhs.avg_lm_sync_ms + rhs.avg_mtp_ref_ms);
                                     const double rhs_hot_l023 = rhs.hot_hit_pct * (40.0 / 24.0);
-                                    std::printf("  [Hot480 Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                    std::printf("  [Hot384 Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                                                 rhs.tok_s, rhs.accept_rate, rhs.avg_emitted, rhs.avg_draft_k, rhs.suffix_pct, rhs.avg_uniq_exps, rhs_hot_l023,
                                                 rhs.avg_draft_ms, rhs.avg_verify_ms,
                                                 rhs.avg_stage_ms, rhs.avg_cpu_moe_ms, rhs.avg_lm_sync_ms, rhs.avg_mtp_ref_ms, hs_other);
