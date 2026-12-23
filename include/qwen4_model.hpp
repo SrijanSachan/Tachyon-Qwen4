@@ -98,6 +98,10 @@ struct SpecStepResult {
     double               verify_ms           = 0.0;
     double               stage_wait_ms       = 0.0;
     double               cpu_moe_ms          = 0.0;
+    double               cpu_l0_23_ms        = 0.0;
+    double               cpu_l24_39_ms       = 0.0;
+    double               cpu_p1_ms           = 0.0;
+    double               cpu_p2_ms           = 0.0;
     double               lm_sync_ms          = 0.0;
     double               mtp_refresh_ms      = 0.0;
     double               total_ms            = 0.0;
@@ -153,12 +157,14 @@ public:
     [[nodiscard]] bool hot_cache_enabled() const noexcept { return hot_cache_enabled_; }
     void clear_hot_cache() { hot_arena_.clear(moe_.hot_cache(), stream_); }
     void set_hot_promotions_enabled(bool enabled) noexcept { hot_promotions_enabled_ = enabled; }
+    void set_pool_spin_us(uint32_t us) noexcept { moe_.set_pool_spin_us(us); }
+    [[nodiscard]] uint32_t pool_spin_us() const noexcept { return moe_.pool_spin_us(); }
 
     // Strike #1: Static blk.0..23 IQ3_S VRAM Hot-Expert Cache (WDDM-safe, CUDA-Graph-preserving)
     static constexpr uint32_t kHotLayerLimit = 24u;
     bool     load_hot_freq_file(const std::string& path);
     bool     save_hot_freq_file(const std::string& path) const;
-    uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 384u, uint32_t min_free_vram_mib = 1150u);
+    uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 448u, uint32_t min_free_vram_mib = 1150u);
     void     clear_static_hot_cache();
     [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_; }
     float    self_test_static_hot_expert();
@@ -294,7 +300,11 @@ private:
         uint32_t&      out_total_experts,
         uint32_t*      out_hot_experts   = nullptr,
         double*        out_stage_wait_ms = nullptr,
-        double*        out_cpu_moe_ms    = nullptr
+        double*        out_cpu_moe_ms    = nullptr,
+        double*        out_cpu_l0_23_ms  = nullptr,
+        double*        out_cpu_l24_39_ms = nullptr,
+        double*        out_cpu_p1_ms     = nullptr,
+        double*        out_cpu_p2_ms     = nullptr
     );
 
     void restore_snapshot(uint32_t snap_idx);

@@ -10,15 +10,13 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 
 namespace qwen4 {
 
 namespace {
-
-// Short spin (~25 us) keeps back-to-back intra-layer work hot without stealing TDP or starving WDDM during GPU attention.
-constexpr uint32_t kSpinIterations = 4000;
-
+// Default idle spin window is controlled dynamically via PhysicalCorePool::set_spin_wait_us().
 } // namespace
 
 std::vector<PhysicalCorePool::CoreBinding> PhysicalCorePool::detect_physical_cores(size_t max_cores) {
@@ -98,9 +96,18 @@ void PhysicalCorePool::worker_loop(size_t tid, CoreBinding binding) {
     uint64_t seen_epoch = 0;
     for (;;) {
         uint64_t cur = epoch_.load(std::memory_order_acquire);
-        for (uint32_t s = 0; cur == seen_epoch && s < kSpinIterations; ++s) {
-            _mm_pause();
-            cur = epoch_.load(std::memory_order_acquire);
+        const uint32_t spin_us = spin_wait_us_.load(std::memory_order_relaxed);
+        if (cur == seen_epoch && spin_us > 0u) {
+            const auto spin_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+            uint32_t iter = 0;
+            while (cur == seen_epoch) {
+                _mm_pause();
+                cur = epoch_.load(std::memory_order_acquire);
+                if (cur != seen_epoch) break;
+                if ((++iter & 255u) == 0u && std::chrono::steady_clock::now() >= spin_deadline) {
+                    break;
+                }
+            }
         }
 
         if (cur == seen_epoch) {

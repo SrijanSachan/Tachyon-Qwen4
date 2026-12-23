@@ -611,38 +611,6 @@ __global__ void scatter_weighted_add_kernel(
     }
 }
 
-// Strike #2: Pre-allocated Q8_1 activation scratch (4 * 256 = 1024 blocks = 36,864 bytes).
-struct BlockQ8_1Dev {
-    float  d;
-    int8_t qs[32];
-};
-static_assert(sizeof(BlockQ8_1Dev) == 36, "BlockQ8_1Dev must be 36 bytes");
-static BlockQ8_1Dev* g_d_q8_1_act = nullptr;
-
-__global__ void quantize_f32_to_q8_1_batch_kernel(
-    const float* __restrict__ x,
-    BlockQ8_1Dev* __restrict__ out,
-    uint32_t in_dim,
-    uint32_t in_stride
-) {
-    const uint32_t b    = blockIdx.x;
-    const uint32_t t    = blockIdx.y;
-    const uint32_t lane = threadIdx.x;
-    const uint32_t n_blocks = in_dim >> 5;
-
-    const float v = __ldg(x + static_cast<size_t>(t) * in_stride + b * 32u + lane);
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
-    }
-    const float d     = amax / 127.0f;
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    BlockQ8_1Dev* dst = out + static_cast<size_t>(t) * n_blocks + b;
-    dst->qs[lane] = static_cast<int8_t>(__float2int_rn(v * inv_d));
-    if (lane == 0u) dst->d = d;
-}
-
 // Alignment-safe uint16_t pack for Q8_0 (34-byte blocks are 2-byte aligned, NOT 4-byte aligned).
 __device__ __forceinline__ int32_t load_q8_0_i32_safe(const uint8_t* qs_base, uint32_t sub) {
     const uint16_t* w16 = reinterpret_cast<const uint16_t*>(qs_base) + sub * 2u;
@@ -652,11 +620,12 @@ __device__ __forceinline__ int32_t load_q8_0_i32_safe(const uint8_t* qs_base, ui
 }
 
 template <int B>
-__global__ void matvec_q8_0_dp4a_widek_kernel(
+__global__ void matvec_q8_0_fp32_widek_kernel(
     const uint8_t* __restrict__ W,
-    const BlockQ8_1Dev* __restrict__ xq,
-    float* __restrict__ y,
+    const float*   __restrict__ x,
+    float*         __restrict__ y,
     uint32_t in_dim,
+    uint32_t in_stride,
     uint32_t out_dim,
     float scale,
     bool accumulate
@@ -670,8 +639,8 @@ __global__ void matvec_q8_0_dp4a_widek_kernel(
 
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t sub  = lane & 7u;
     const uint32_t grp  = lane >> 3;
+    const uint32_t sub  = lane & 7u;
 
     float acc[B];
     #pragma unroll
@@ -681,13 +650,17 @@ __global__ void matvec_q8_0_dp4a_widek_kernel(
         const uint8_t* blk = row_ptr + static_cast<size_t>(b) * 34u;
         const float    d_w = __half2float(__ldg(reinterpret_cast<const half*>(blk)));
         const int32_t  w4  = load_q8_0_i32_safe(blk + 2u, sub);
+        const float    w0  = static_cast<float>(static_cast<int8_t>( w4        & 0xFF));
+        const float    w1  = static_cast<float>(static_cast<int8_t>((w4 >> 8)  & 0xFF));
+        const float    w2  = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFF));
+        const float    w3  = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFF));
+        const uint32_t col = b * 32u + sub * 4u;
 
         #pragma unroll
         for (int t = 0; t < B; ++t) {
-            const BlockQ8_1Dev* xb = xq + static_cast<size_t>(t) * n_blocks + b;
-            const int32_t       x4 = *reinterpret_cast<const int32_t*>(xb->qs + sub * 4u);
-            const int32_t       id = __dp4a(w4, x4, 0);
-            acc[t] = fmaf(d_w * xb->d, static_cast<float>(id), acc[t]);
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * in_stride + col));
+            const float  dp = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, w3 * xv.w)));
+            acc[t] = fmaf(d_w, dp, acc[t]);
         }
     }
 
@@ -703,56 +676,6 @@ __global__ void matvec_q8_0_dp4a_widek_kernel(
         #pragma unroll
         for (int t = 0; t < B; ++t) {
             const float  val  = (s_red[t][0] + s_red[t][1] + s_red[t][2] + s_red[t][3]) * scale;
-            const size_t oidx = static_cast<size_t>(t) * out_dim + row;
-            y[oidx] = accumulate ? (y[oidx] + val) : val;
-        }
-    }
-}
-
-template <int B>
-__global__ void matvec_q8_0_dp4a_batch_kernel(
-    const uint8_t* __restrict__ W,
-    const BlockQ8_1Dev* __restrict__ xq,
-    float* __restrict__ y,
-    uint32_t in_dim,
-    uint32_t out_dim,
-    float scale,
-    bool accumulate
-) {
-    const uint32_t row  = blockIdx.x * (blockDim.x / kWarpSize) + (threadIdx.x >> 5);
-    const uint32_t lane = threadIdx.x & 31u;
-    if (row >= out_dim) return;
-
-    const uint32_t n_blocks   = in_dim >> 5;
-    const size_t   row_stride = static_cast<size_t>(n_blocks) * 34u;
-    const uint8_t* row_ptr    = W + static_cast<size_t>(row) * row_stride;
-
-    const uint32_t grp = lane >> 3;
-    const uint32_t sub = lane & 7u;
-
-    float acc[B];
-    #pragma unroll
-    for (int t = 0; t < B; ++t) acc[t] = 0.0f;
-
-    for (uint32_t b = grp; b < n_blocks; b += 4u) {
-        const uint8_t* blk = row_ptr + static_cast<size_t>(b) * 34u;
-        const float    d_w = __half2float(__ldg(reinterpret_cast<const half*>(blk)));
-        const int32_t  w4  = load_q8_0_i32_safe(blk + 2u, sub);
-
-        #pragma unroll
-        for (int t = 0; t < B; ++t) {
-            const BlockQ8_1Dev* xb = xq + static_cast<size_t>(t) * n_blocks + b;
-            const int32_t       x4 = *reinterpret_cast<const int32_t*>(xb->qs + sub * 4u);
-            const int32_t       id = __dp4a(w4, x4, 0);
-            acc[t] = fmaf(d_w * xb->d, static_cast<float>(id), acc[t]);
-        }
-    }
-
-    #pragma unroll
-    for (int t = 0; t < B; ++t) {
-        acc[t] = warp_reduce_sum(acc[t]);
-        if (lane == 0u) {
-            const float  val  = acc[t] * scale;
             const size_t oidx = static_cast<size_t>(t) * out_dim + row;
             y[oidx] = accumulate ? (y[oidx] + val) : val;
         }
@@ -930,13 +853,13 @@ __global__ void hc_up_gated_mix_q8_0_batch_kernel(
     }
 }
 
-// Strike #2: Fused shared-expert gate + up + SwiGLU (Q8_0 __dp4a, 1 output row per block).
+// Phase A: Fused shared-expert gate + up + SwiGLU with direct FP32 activations (zero Q8_1 quant launch).
 template <int B>
-__global__ void fused_gate_up_swiglu_q8_0_batch_kernel(
+__global__ void fused_gate_up_swiglu_q8_0_fp32_batch_kernel(
     const uint8_t* __restrict__ d_gate_w,
     const uint8_t* __restrict__ d_up_w,
-    const BlockQ8_1Dev* __restrict__ xq,
-    float* __restrict__ d_swiglu_out,
+    const float*   __restrict__ x,
+    float*         __restrict__ d_swiglu_out,
     uint32_t in_dim,
     uint32_t out_dim
 ) {
@@ -965,13 +888,21 @@ __global__ void fused_gate_up_swiglu_q8_0_batch_kernel(
         const int32_t  gw = load_q8_0_i32_safe(gb + 2u, sub);
         const int32_t  uw = load_q8_0_i32_safe(ub + 2u, sub);
 
+        const float g0 = static_cast<float>(static_cast<int8_t>( gw        & 0xFF));
+        const float g1 = static_cast<float>(static_cast<int8_t>((gw >> 8)  & 0xFF));
+        const float g2 = static_cast<float>(static_cast<int8_t>((gw >> 16) & 0xFF));
+        const float g3 = static_cast<float>(static_cast<int8_t>((gw >> 24) & 0xFF));
+        const float u0 = static_cast<float>(static_cast<int8_t>( uw        & 0xFF));
+        const float u1 = static_cast<float>(static_cast<int8_t>((uw >> 8)  & 0xFF));
+        const float u2 = static_cast<float>(static_cast<int8_t>((uw >> 16) & 0xFF));
+        const float u3 = static_cast<float>(static_cast<int8_t>((uw >> 24) & 0xFF));
+        const uint32_t col = b * 32u + sub * 4u;
+
         #pragma unroll
         for (int t = 0; t < B; ++t) {
-            const BlockQ8_1Dev* xb = xq + static_cast<size_t>(t) * n_blocks + b;
-            const int32_t       x4 = *reinterpret_cast<const int32_t*>(xb->qs + sub * 4u);
-            const float         xd = xb->d;
-            g_acc[t] = fmaf(gd * xd, static_cast<float>(__dp4a(gw, x4, 0)), g_acc[t]);
-            u_acc[t] = fmaf(ud * xd, static_cast<float>(__dp4a(uw, x4, 0)), u_acc[t]);
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * in_dim + col));
+            g_acc[t] = fmaf(gd, fmaf(g0, xv.x, fmaf(g1, xv.y, fmaf(g2, xv.z, g3 * xv.w))), g_acc[t]);
+            u_acc[t] = fmaf(ud, fmaf(u0, xv.x, fmaf(u1, xv.y, fmaf(u2, xv.z, u3 * xv.w))), u_acc[t]);
         }
     }
 
@@ -1159,17 +1090,9 @@ void launch_matvec_batch_t(
                 static_cast<const __nv_bfloat16*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
             break;
         case GGML_TYPE_Q8_0:
-            if (g_d_q8_1_act != nullptr && (in_dim % 32u == 0u) && in_dim >= 256u && in_dim <= 8192u) {
-                dim3 qgrid(in_dim >> 5, static_cast<uint32_t>(B));
-                quantize_f32_to_q8_1_batch_kernel<<<qgrid, 32u, 0, stream>>>(
-                    d_x, g_d_q8_1_act, in_dim, in_stride);
-                if (out_dim <= 512u && in_dim >= 1024u) {
-                    matvec_q8_0_dp4a_widek_kernel<B><<<out_dim, 128u, 0, stream>>>(
-                        static_cast<const uint8_t*>(d_weight), g_d_q8_1_act, d_y, in_dim, out_dim, scale, accumulate);
-                } else {
-                    matvec_q8_0_dp4a_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
-                        static_cast<const uint8_t*>(d_weight), g_d_q8_1_act, d_y, in_dim, out_dim, scale, accumulate);
-                }
+            if (out_dim <= 512u && in_dim >= 1024u && (in_dim % 32u == 0u)) {
+                matvec_q8_0_fp32_widek_kernel<B><<<out_dim, 128u, 0, stream>>>(
+                    static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
             } else {
                 matvec_q8_0_batch_kernel<B><<<grid, kThreads, 0, stream>>>(
                     static_cast<const uint8_t*>(d_weight), d_x, d_y, in_dim, in_stride, out_dim, scale, accumulate);
@@ -2205,9 +2128,6 @@ void gpu_init_iq3s_grid() {
 
     cudaMemcpyToSymbol(c_iq3s_grid, h_grid, sizeof(h_grid));
     cudaMemcpyToSymbol(c_iq3s_d_mul, &d_mul, sizeof(float));
-    if (!g_d_q8_1_act) {
-        cudaMalloc(&g_d_q8_1_act, static_cast<size_t>(4u * 256u) * sizeof(BlockQ8_1Dev));
-    }
     initialized = true;
 }
 
@@ -2477,16 +2397,13 @@ void gpu_fused_gate_up_swiglu_batch(
     uint32_t     batch_n,
     cudaStream_t stream
 ) {
-    if (gtype == GGML_TYPE_Q8_0 && utype == GGML_TYPE_Q8_0 && g_d_q8_1_act != nullptr &&
-        (in_dim % 32u == 0u) && in_dim <= 8192u && batch_n >= 1u && batch_n <= 4u) {
-        dim3 qgrid(in_dim >> 5, batch_n);
-        quantize_f32_to_q8_1_batch_kernel<<<qgrid, 32u, 0, stream>>>(
-            d_x_batch, g_d_q8_1_act, in_dim, in_dim);
+    if (gtype == GGML_TYPE_Q8_0 && utype == GGML_TYPE_Q8_0 &&
+        (in_dim % 32u == 0u) && batch_n >= 1u && batch_n <= 4u) {
         switch (batch_n) {
-            case 1: fused_gate_up_swiglu_q8_0_batch_kernel<1><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), g_d_q8_1_act, d_swiglu_out, in_dim, out_dim); break;
-            case 2: fused_gate_up_swiglu_q8_0_batch_kernel<2><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), g_d_q8_1_act, d_swiglu_out, in_dim, out_dim); break;
-            case 3: fused_gate_up_swiglu_q8_0_batch_kernel<3><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), g_d_q8_1_act, d_swiglu_out, in_dim, out_dim); break;
-            case 4: fused_gate_up_swiglu_q8_0_batch_kernel<4><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), g_d_q8_1_act, d_swiglu_out, in_dim, out_dim); break;
+            case 1: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<1><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
+            case 2: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<2><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
+            case 3: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<3><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
+            case 4: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<4><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
         }
         return;
     }

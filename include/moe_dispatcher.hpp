@@ -146,6 +146,8 @@ public:
 
     [[nodiscard]] HotExpertCache& hot_cache() noexcept { return hot_cache_; }
     [[nodiscard]] const MappedStagingBuffer& staging() const noexcept { return staging_; }
+    void set_pool_spin_us(uint32_t us) noexcept { pool_.set_spin_wait_us(us); }
+    [[nodiscard]] uint32_t pool_spin_us() const noexcept { return pool_.spin_wait_us(); }
 
     // Runs one MoE layer with overlapped GPU (shared + hot experts) and 8-core AVX2 CPU (cold DDR5 experts).
     // Fuses: d_residual_inout += d_gpu_moe_out + cpu_partial_out.

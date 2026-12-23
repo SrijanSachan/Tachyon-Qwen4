@@ -40,20 +40,7 @@ alignas(16) constexpr int8_t kCpuIQ4NLLut[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
-constexpr std::array<uint64_t, 256> make_sign_lut8() noexcept {
-    std::array<uint64_t, 256> lut{};
-    for (uint32_t b = 0; b < 256u; ++b) {
-        uint64_t v = 0;
-        for (uint32_t k = 0; k < 8u; ++k) {
-            const uint64_t s = (b & (1u << k)) ? 0xFFull : 0x01ull;
-            v |= (s << (k * 8u));
-        }
-        lut[b] = v;
-    }
-    return lut;
-}
 
-alignas(64) constexpr std::array<uint64_t, 256> kSignLut8 = make_sign_lut8();
 
 inline int32_t hsum256_epi32(__m256i v) noexcept {
     const __m128i lo = _mm256_castsi256_si128(v);
@@ -123,6 +110,13 @@ inline void vec_dot_iq3_s_q8_K_reg(
     int n_blocks,
     float* __restrict out
 ) noexcept {
+    const __m256i kSignShuf = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2,  3, 3, 3, 3, 3, 3, 3, 3
+    );
+    const __m256i kBitMask = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ULL));
+    const __m256i kOnes    = _mm256_set1_epi8(1);
+
     const BlockQ8K* y0 = y_ptrs[0];
     const BlockQ8K* y1 = (M >= 2) ? y_ptrs[1] : nullptr;
     const BlockQ8K* y2 = (M >= 3) ? y_ptrs[2] : nullptr;
@@ -166,13 +160,11 @@ inline void vec_dot_iq3_s_q8_K_reg(
                 static_cast<int>(g3), static_cast<int>(g2), static_cast<int>(g1), static_cast<int>(g0)
             );
 
-            const uint8_t* sg_s   = signs + s * 4;
-            const __m256i  sgn_i8 = _mm256_set_epi64x(
-                static_cast<long long>(kSignLut8[sg_s[3]]),
-                static_cast<long long>(kSignLut8[sg_s[2]]),
-                static_cast<long long>(kSignLut8[sg_s[1]]),
-                static_cast<long long>(kSignLut8[sg_s[0]])
-            );
+            uint32_t s32;
+            std::memcpy(&s32, signs + s * 4, sizeof(uint32_t));
+            const __m256i s_bcast = _mm256_set1_epi32(static_cast<int>(s32));
+            const __m256i s_bits  = _mm256_and_si256(_mm256_shuffle_epi8(s_bcast, kSignShuf), kBitMask);
+            const __m256i sgn_i8  = _mm256_or_si256(_mm256_cmpeq_epi8(s_bits, kBitMask), kOnes);
 
             const int y_off = s * 32;
             {
@@ -378,6 +370,13 @@ inline void vec_dot_iq3_s_q8_K_m1_2rows(
     float& out0,
     float& out1
 ) noexcept {
+    const __m256i kSignShuf = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2,  3, 3, 3, 3, 3, 3, 3, 3
+    );
+    const __m256i kBitMask = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ULL));
+    const __m256i kOnes    = _mm256_set1_epi8(1);
+
     float sum0 = 0.0f;
     float sum1 = 0.0f;
 
@@ -412,13 +411,10 @@ inline void vec_dot_iq3_s_q8_K_m1_2rows(
                 static_cast<int>(g_cpu_iq3s_grid[qs_s0[1] | ((qh_s0 & 0x02u) << 7)]),
                 static_cast<int>(g_cpu_iq3s_grid[qs_s0[0] | ((qh_s0 & 0x01u) << 8)])
             );
-            const uint8_t* sg_s0  = sg0 + s * 4;
-            const __m256i  sgn0   = _mm256_set_epi64x(
-                static_cast<long long>(kSignLut8[sg_s0[3]]),
-                static_cast<long long>(kSignLut8[sg_s0[2]]),
-                static_cast<long long>(kSignLut8[sg_s0[1]]),
-                static_cast<long long>(kSignLut8[sg_s0[0]])
-            );
+            uint32_t s32_0;
+            std::memcpy(&s32_0, sg0 + s * 4, sizeof(uint32_t));
+            const __m256i sb0   = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(s32_0)), kSignShuf), kBitMask);
+            const __m256i sgn0  = _mm256_or_si256(_mm256_cmpeq_epi8(sb0, kBitMask), kOnes);
 
             // Row 1
             const uint8_t  sc_b1  = sc1[s >> 1];
@@ -435,13 +431,10 @@ inline void vec_dot_iq3_s_q8_K_m1_2rows(
                 static_cast<int>(g_cpu_iq3s_grid[qs_s1[1] | ((qh_s1 & 0x02u) << 7)]),
                 static_cast<int>(g_cpu_iq3s_grid[qs_s1[0] | ((qh_s1 & 0x01u) << 8)])
             );
-            const uint8_t* sg_s1  = sg1 + s * 4;
-            const __m256i  sgn1   = _mm256_set_epi64x(
-                static_cast<long long>(kSignLut8[sg_s1[3]]),
-                static_cast<long long>(kSignLut8[sg_s1[2]]),
-                static_cast<long long>(kSignLut8[sg_s1[1]]),
-                static_cast<long long>(kSignLut8[sg_s1[0]])
-            );
+            uint32_t s32_1;
+            std::memcpy(&s32_1, sg1 + s * 4, sizeof(uint32_t));
+            const __m256i sb1   = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(s32_1)), kSignShuf), kBitMask);
+            const __m256i sgn1  = _mm256_or_si256(_mm256_cmpeq_epi8(sb1, kBitMask), kOnes);
 
             a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(q3_0, _mm256_sign_epi8(yj, sgn0)), vsc0));
             a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(q3_1, _mm256_sign_epi8(yj, sgn1)), vsc1));

@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <mmsystem.h>
 
 #include "cpu_pool.hpp"
 #include "gpu_ops.hpp"
@@ -38,8 +39,12 @@ struct BenchRun {
     double               avg_draft_ms   = 0.0;
     double               avg_verify_ms  = 0.0;
     double               avg_stage_ms   = 0.0;
-    double               avg_cpu_moe_ms = 0.0;
-    double               avg_lm_sync_ms = 0.0;
+    double               avg_cpu_moe_ms  = 0.0;
+    double               avg_cpu_l0_23   = 0.0;
+    double               avg_cpu_l24_39  = 0.0;
+    double               avg_cpu_p1_ms   = 0.0;
+    double               avg_cpu_p2_ms   = 0.0;
+    double               avg_lm_sync_ms  = 0.0;
     double               avg_mtp_ref_ms = 0.0;
     double               avg_draft_k    = 0.0;
     double               suffix_pct     = 0.0;
@@ -265,9 +270,19 @@ BenchRun run_generation(
     }
 
     if (print_stream) {
-        std::printf("\n[Prefill: %zu tok | %.1f tok/s | MTP K=%u]\nAssistant> ",
-                    prompt_ids.size(), (prompt_ids.size() * 1000.0) / std::max(prefill_ms, 1e-3),
-                    (draft_k > 0 && model.mtp_available()) ? draft_k : 0u);
+        if (draft_k > 0 && model.mtp_available()) {
+            const auto& sc = model.spec_config();
+            if (sc.adaptive_k && sc.use_suffix_draft) {
+                std::printf("\n[Prefill: %zu tok | %.1f tok/s | Adapt+Suf K<=%u]\nAssistant> ",
+                            prompt_ids.size(), (prompt_ids.size() * 1000.0) / std::max(prefill_ms, 1e-3), draft_k);
+            } else {
+                std::printf("\n[Prefill: %zu tok | %.1f tok/s | MTP K=%u]\nAssistant> ",
+                            prompt_ids.size(), (prompt_ids.size() * 1000.0) / std::max(prefill_ms, 1e-3), draft_k);
+            }
+        } else {
+            std::printf("\n[Prefill: %zu tok | %.1f tok/s | MTP K=0]\nAssistant> ",
+                        prompt_ids.size(), (prompt_ids.size() * 1000.0) / std::max(prefill_ms, 1e-3));
+        }
         std::fflush(stdout);
     }
 
@@ -287,8 +302,12 @@ BenchRun run_generation(
     double   draft_ms_acc   = 0.0;
     double   verify_ms_acc  = 0.0;
     double   stage_ms_acc   = 0.0;
-    double   cpu_moe_ms_acc = 0.0;
-    double   lm_sync_ms_acc = 0.0;
+    double   cpu_moe_ms_acc  = 0.0;
+    double   cpu_l0_23_acc   = 0.0;
+    double   cpu_l24_39_acc  = 0.0;
+    double   cpu_p1_ms_acc   = 0.0;
+    double   cpu_p2_ms_acc   = 0.0;
+    double   lm_sync_ms_acc  = 0.0;
     double   mtp_ref_ms_acc = 0.0;
     uint64_t suffix_rounds   = 0;
 
@@ -313,6 +332,10 @@ BenchRun run_generation(
             verify_ms_acc  += sr.verify_ms;
             stage_ms_acc   += sr.stage_wait_ms;
             cpu_moe_ms_acc += sr.cpu_moe_ms;
+            cpu_l0_23_acc  += sr.cpu_l0_23_ms;
+            cpu_l24_39_acc += sr.cpu_l24_39_ms;
+            cpu_p1_ms_acc  += sr.cpu_p1_ms;
+            cpu_p2_ms_acc  += sr.cpu_p2_ms;
             lm_sync_ms_acc += sr.lm_sync_ms;
             mtp_ref_ms_acc += sr.mtp_refresh_ms;
             total_accepted += sr.accepted_drafts;
@@ -349,6 +372,10 @@ BenchRun run_generation(
         out.avg_verify_ms  = rounds > 0 ? (verify_ms_acc / rounds) : 0.0;
         out.avg_stage_ms   = rounds > 0 ? (stage_ms_acc / rounds) : 0.0;
         out.avg_cpu_moe_ms = rounds > 0 ? (cpu_moe_ms_acc / rounds) : 0.0;
+        out.avg_cpu_l0_23  = rounds > 0 ? (cpu_l0_23_acc / rounds) : 0.0;
+        out.avg_cpu_l24_39 = rounds > 0 ? (cpu_l24_39_acc / rounds) : 0.0;
+        out.avg_cpu_p1_ms  = rounds > 0 ? (cpu_p1_ms_acc / rounds) : 0.0;
+        out.avg_cpu_p2_ms  = rounds > 0 ? (cpu_p2_ms_acc / rounds) : 0.0;
         out.avg_lm_sync_ms = rounds > 0 ? (lm_sync_ms_acc / rounds) : 0.0;
         out.avg_mtp_ref_ms = rounds > 0 ? (mtp_ref_ms_acc / rounds) : 0.0;
         out.avg_draft_k    = rounds > 0 ? (static_cast<double>(total_drafted) / rounds) : 0.0;
@@ -357,8 +384,9 @@ BenchRun run_generation(
 
     if (print_stream && gen_count > 0) {
         if (draft_k > 0 && model.mtp_available()) {
-            std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | uniq_exp=%.1f/layer]\n",
-                        gen_count, gen_ms, out.tok_s, out.accept_rate, out.avg_emitted, out.avg_uniq_exps);
+            const double hot_l023 = out.hot_hit_pct * (40.0 / 24.0);
+            std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot_L0_23=%.1f%% | uniq_exp=%.1f/layer]\n",
+                        gen_count, gen_ms, out.tok_s, out.accept_rate, out.avg_emitted, out.avg_draft_k, hot_l023, out.avg_uniq_exps);
         } else {
             std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s]\n", gen_count, gen_ms, out.tok_s);
         }
@@ -433,6 +461,14 @@ std::vector<int32_t> build_ascii_draft_vocab(
 
 int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
+#ifdef _WIN32
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    struct TimePeriodGuard {
+        TimePeriodGuard()  { timeBeginPeriod(1); }
+        ~TimePeriodGuard() { timeEndPeriod(1); }
+    } time_period_guard;
+#endif
     try {
         std::filesystem::path shard1 =
             (argc > 1 && std::string_view(argv[1]).rfind("--", 0) != 0)
@@ -469,7 +505,7 @@ int main(int argc, char** argv) {
 
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
-            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(384u, 1150u);
+            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(448u, 1150u);
             if (loaded_hot > 0u) {
                 const float hot_err = model.self_test_static_hot_expert();
                 std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -547,14 +583,37 @@ int main(int argc, char** argv) {
                             sc.use_suffix_draft = true;
                             model.set_spec_config(sc);
 
+                            model.set_pool_spin_us(0u);
                             const auto ra = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
                             const double a_other = ra.avg_verify_ms - (ra.avg_stage_ms + ra.avg_cpu_moe_ms + ra.avg_lm_sync_ms + ra.avg_mtp_ref_ms);
                             const double ra_hot_l023 = ra.hot_hit_pct * (40.0 / 24.0);
+                            const double ra_ovh = ra.avg_cpu_moe_ms - ra.avg_cpu_p1_ms - ra.avg_cpu_p2_ms;
                             std::printf("  [Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                                         ra.tok_s, ra.tok_s / std::max(r0.tok_s, 1e-6),
                                         ra.accept_rate, ra.avg_emitted, ra.avg_draft_k, ra.suffix_pct, ra.avg_uniq_exps, ra_hot_l023,
                                         ra.avg_draft_ms, ra.avg_verify_ms,
                                         ra.avg_stage_ms, ra.avg_cpu_moe_ms, ra.avg_lm_sync_ms, ra.avg_mtp_ref_ms, a_other);
+                            std::printf("      -> cpu breakdown: L0-23=%.1fms L24-39=%.1fms | P1=%.1fms P2=%.1fms overhead=%.1fms\n",
+                                        ra.avg_cpu_l0_23, ra.avg_cpu_l24_39, ra.avg_cpu_p1_ms, ra.avg_cpu_p2_ms, ra_ovh);
+
+                            model.set_pool_spin_us(600u);
+                            const auto ra600 = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                            const double a600_other = ra600.avg_verify_ms - (ra600.avg_stage_ms + ra600.avg_cpu_moe_ms + ra600.avg_lm_sync_ms + ra600.avg_mtp_ref_ms);
+                            const double ra600_hot_l023 = ra600.hot_hit_pct * (40.0 / 24.0);
+                            const double ra600_ovh = ra600.avg_cpu_moe_ms - ra600.avg_cpu_p1_ms - ra600.avg_cpu_p2_ms;
+                            std::printf("  [Adapt+Suf spin=600us] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                        ra600.tok_s, ra600.tok_s / std::max(r0.tok_s, 1e-6),
+                                        ra600.accept_rate, ra600.avg_emitted, ra600.avg_draft_k, ra600.suffix_pct, ra600.avg_uniq_exps, ra600_hot_l023,
+                                        ra600.avg_draft_ms, ra600.avg_verify_ms,
+                                        ra600.avg_stage_ms, ra600.avg_cpu_moe_ms, ra600.avg_lm_sync_ms, ra600.avg_mtp_ref_ms, a600_other);
+                            std::printf("      -> cpu breakdown: L0-23=%.1fms L24-39=%.1fms | P1=%.1fms P2=%.1fms overhead=%.1fms\n",
+                                        ra600.avg_cpu_l0_23, ra600.avg_cpu_l24_39, ra600.avg_cpu_p1_ms, ra600.avg_cpu_p2_ms, ra600_ovh);
+
+                            const uint32_t best_spin_us = (ra600.tok_s > ra.tok_s) ? 600u : 0u;
+                            best_s = std::max(best_s, std::max(ra.tok_s, ra600.tok_s));
+                            model.set_pool_spin_us(best_spin_us);
+                            std::printf("  [Pool] Selected spin_wait_us=%u (%.2f tok/s vs %.2f tok/s)\n",
+                                        best_spin_us, std::max(ra.tok_s, ra600.tok_s), std::min(ra.tok_s, ra600.tok_s));
 
                             const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
                             const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
@@ -566,7 +625,7 @@ int main(int argc, char** argv) {
 
                             if (model.static_hot_expert_count() == 0u) {
                                 model.save_hot_freq_file(hot_freq_path);
-                                const uint32_t built = model.build_static_iq3s_hot_cache(384u, 1150u);
+                                const uint32_t built = model.build_static_iq3s_hot_cache(448u, 1150u);
                                 if (built > 0u) {
                                     const float hot_err = model.self_test_static_hot_expert();
                                     std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -574,7 +633,7 @@ int main(int argc, char** argv) {
                                     const auto rh = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
                                     const double h_other = rh.avg_verify_ms - (rh.avg_stage_ms + rh.avg_cpu_moe_ms + rh.avg_lm_sync_ms + rh.avg_mtp_ref_ms);
                                     const double rh_hot_l023 = rh.hot_hit_pct * (40.0 / 24.0);
-                                    std::printf("  [Hot384 Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                    std::printf("  [Hot448 Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                                                 rh.tok_s, rh.tok_s / std::max(r0.tok_s, 1e-6),
                                                 rh.accept_rate, rh.avg_emitted, rh.avg_draft_k, rh.suffix_pct, rh.avg_uniq_exps, rh_hot_l023,
                                                 rh.avg_draft_ms, rh.avg_verify_ms,
@@ -583,7 +642,7 @@ int main(int argc, char** argv) {
                                     const auto rhs = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
                                     const double hs_other = rhs.avg_verify_ms - (rhs.avg_stage_ms + rhs.avg_cpu_moe_ms + rhs.avg_lm_sync_ms + rhs.avg_mtp_ref_ms);
                                     const double rhs_hot_l023 = rhs.hot_hit_pct * (40.0 / 24.0);
-                                    std::printf("  [Hot384 Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                    std::printf("  [Hot448 Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                                                 rhs.tok_s, rhs.accept_rate, rhs.avg_emitted, rhs.avg_draft_k, rhs.suffix_pct, rhs.avg_uniq_exps, rhs_hot_l023,
                                                 rhs.avg_draft_ms, rhs.avg_verify_ms,
                                                 rhs.avg_stage_ms, rhs.avg_cpu_moe_ms, rhs.avg_lm_sync_ms, rhs.avg_mtp_ref_ms, hs_other);
@@ -593,7 +652,8 @@ int main(int argc, char** argv) {
                             best_k = 3; // Interactive chat uses Adaptive K<=3 + Suffix Matcher
                         }
                                                                             
-            std::printf("\n[Engine] Interactive chat ready using MTP K=%u (%.2f tok/s peak)\n", best_k, best_s);
+            std::printf("\n[Engine] Interactive chat ready using Adapt+Suf K<=%u (%.2f tok/s peak, spin=%uus)\n",
+                        best_k, best_s, model.pool_spin_us());
 
             qwen4::SamplerParams chat_sampler{};
             chat_sampler.temperature = 0.6f;
@@ -609,6 +669,9 @@ int main(int argc, char** argv) {
                 if (line == "/savehot") {
                     const bool ok = model.save_hot_freq_file(hot_freq_path);
                     std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
+                    if (ok) {
+                        model.build_static_iq3s_hot_cache(448u, 900u);
+                    }
                     continue;
                 }
                 run_generation(model, tokenizer, line, chat_sampler, best_k, 1024, true);

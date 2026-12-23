@@ -92,4 +92,4 @@ target_link_libraries(qwen4_core
 add_executable(qwen4_test
     src/main.cpp
 )
-target_link_libraries(qwen4_test PRIVATE qwen4_core)
+target_link_libraries(qwen4_test PRIVATE qwen4_core winmm)

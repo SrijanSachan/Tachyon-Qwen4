@@ -1076,7 +1076,7 @@ void Qwen4Model::self_test_strike2_kernels() {
         free_dev(d_ids);
     }
 
-    std::printf("[SelfTest] Strike #2 GPU Kernels       : q8_dp4a=%.2e hc_mix=%.2e shexp=%.2e q6k_batch=%.2e q6k_idx=%.2e\n",
+    std::printf("[SelfTest] Strike #2 GPU Kernels       : q8_fp32_1rpb=%.2e hc_mix=%.2e shexp=%.2e q6k_batch=%.2e q6k_idx=%.2e\n",
                 err_q8, err_hc, err_shexp, err_q6k_b, err_q6k_i);
 }
 
@@ -1387,7 +1387,11 @@ void Qwen4Model::forward_verify_batch(
     uint32_t&      out_total_experts,
     uint32_t*      out_hot_experts,
     double*        out_stage_wait_ms,
-    double*        out_cpu_moe_ms
+    double*        out_cpu_moe_ms,
+    double*        out_cpu_l0_23_ms,
+    double*        out_cpu_l24_39_ms,
+    double*        out_cpu_p1_ms,
+    double*        out_cpu_p2_ms
 ) {
     const uint32_t H       = cfg_.hidden_dim;
     const uint32_t F       = cfg_.ffn_dim;
@@ -1400,6 +1404,10 @@ void Qwen4Model::forward_verify_batch(
     if (out_hot_experts)   *out_hot_experts   = 0;
     if (out_stage_wait_ms) *out_stage_wait_ms = 0.0;
     if (out_cpu_moe_ms)    *out_cpu_moe_ms    = 0.0;
+    if (out_cpu_l0_23_ms)  *out_cpu_l0_23_ms  = 0.0;
+    if (out_cpu_l24_39_ms) *out_cpu_l24_39_ms = 0.0;
+    if (out_cpu_p1_ms)     *out_cpu_p1_ms     = 0.0;
+    if (out_cpu_p2_ms)     *out_cpu_p2_ms     = 0.0;
 
     uint32_t promotions_done = 0;
     const bool use_hot_cache = hot_cache_enabled_ && (hot_arena_.capacity_experts() > 0);
@@ -1774,13 +1782,26 @@ void Qwen4Model::forward_verify_batch(
 
         if (cold_evals_layer > 0) {
             const int32_t* idx_ptr = (use_hot_cache || use_static_hot) ? cold_idx_buf : h_batch_topk_idx_;
+            const bool     want_pt = (out_cpu_p1_ms || out_cpu_p2_ms);
+            PassTimings    pt{};
             const auto tc0 = std::chrono::steady_clock::now();
             const BatchMoEStats bms = moe_.run_cpu_experts_batch(
-                lw.moe_exps, h_batch_hidden_in_, idx_ptr, h_batch_topk_wt_, n_tokens, h_batch_cpu_out_
+                lw.moe_exps, h_batch_hidden_in_, idx_ptr, h_batch_topk_wt_, n_tokens, h_batch_cpu_out_,
+                want_pt ? &pt : nullptr
             );
             const auto tc1 = std::chrono::steady_clock::now();
+            const double layer_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
             if (out_cpu_moe_ms) {
-                *out_cpu_moe_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+                *out_cpu_moe_ms += layer_ms;
+            }
+            if (l < kHotLayerLimit) {
+                if (out_cpu_l0_23_ms) *out_cpu_l0_23_ms += layer_ms;
+            } else {
+                if (out_cpu_l24_39_ms) *out_cpu_l24_39_ms += layer_ms;
+            }
+            if (want_pt) {
+                if (out_cpu_p1_ms) *out_cpu_p1_ms += pt.pass1_us * 1e-3;
+                if (out_cpu_p2_ms) *out_cpu_p2_ms += pt.pass2_us * 1e-3;
             }
             out_unique_experts += bms.unique_experts_eval;
         } else if (use_graphs && l + 1 != ple_layer_idx_ && l + 1 != cfg_.num_layers) {
@@ -2002,7 +2023,8 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     forward_verify_batch(
         verify_tokens.data(), N, start_pos, true, LogitMode::All,
         res.unique_experts_sum, res.total_experts_sum,
-        &res.hot_experts_sum, &res.stage_wait_ms, &res.cpu_moe_ms
+        &res.hot_experts_sum, &res.stage_wait_ms, &res.cpu_moe_ms,
+        &res.cpu_l0_23_ms, &res.cpu_l24_39_ms, &res.cpu_p1_ms, &res.cpu_p2_ms
     );
     const auto t_after_batch = std::chrono::steady_clock::now();
 

@@ -31,6 +31,10 @@ public:
     // Ultra-fast spin barrier usable INSIDE a parallel_run() callback by all nthreads.
     void barrier() noexcept;
 
+    // Configurable idle spin window in microseconds before workers park via epoch_.wait().
+    void set_spin_wait_us(uint32_t us) noexcept { spin_wait_us_.store(us, std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t spin_wait_us() const noexcept { return spin_wait_us_.load(std::memory_order_relaxed); }
+
 private:
     struct CoreBinding {
         uint16_t group = 0;
@@ -52,6 +56,7 @@ private:
     alignas(64) std::atomic<size_t>   barrier_count_{0};
     alignas(64) std::atomic<uint64_t> barrier_gen_{0};
     alignas(64) std::atomic<bool>     stop_{false};
+    alignas(64) std::atomic<uint32_t> spin_wait_us_{0};
 };
 
 } // namespace qwen4
