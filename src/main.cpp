@@ -115,6 +115,7 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
     double moe_l0_n1_us = 0.0, moe_l0_n3_us = 0.0, moe_l0_p1_us = 0.0, moe_l0_p2_us = 0.0, moe_l0_err = 0.0;
     double moe_l24_n1_us = 0.0, moe_l24_n3_us = 0.0, moe_l24_p1_us = 0.0, moe_l24_p2_us = 0.0, moe_l24_err = 0.0;
     double cold_40l_ms = 0.0, cold_40l_p1_ms = 0.0, cold_40l_p2_ms = 0.0;
+    double cold_40l_l023_ms = 0.0, cold_40l_l2439_ms = 0.0;
     {
         qwen4::MoEDispatcher disp(pool, 2048, 512, 8);
         std::vector<float> x(3 * 2048, 0.01f);
@@ -183,21 +184,31 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
             }
         }
         if (!all_w.empty()) {
+            // 1 silent warmup sweep across all 40 layers so cold NVMe page-ins don't poison timing
+            for (const auto& w : all_w) {
+                disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 3, y.data());
+            }
+
             constexpr int kSweeps = 3;
             double total_p1_us = 0.0, total_p2_us = 0.0;
+            double l023_us = 0.0, l2439_us = 0.0;
             const auto c0 = std::chrono::steady_clock::now();
             for (int sw = 0; sw < kSweeps; ++sw) {
-                for (const auto& w : all_w) {
+                for (size_t li = 0; li < all_w.size(); ++li) {
                     qwen4::PassTimings pt{};
-                    disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 3, y.data(), &pt);
+                    disp.run_cpu_experts_batch(all_w[li], x.data(), idx3, wt3, 3, y.data(), &pt);
                     total_p1_us += pt.pass1_us;
                     total_p2_us += pt.pass2_us;
+                    if (li < 24u) l023_us  += (pt.pass1_us + pt.pass2_us);
+                    else          l2439_us += (pt.pass1_us + pt.pass2_us);
                 }
             }
             const auto c1 = std::chrono::steady_clock::now();
-            cold_40l_ms    = std::chrono::duration<double, std::milli>(c1 - c0).count() / kSweeps;
-            cold_40l_p1_ms = (total_p1_us * 1e-3) / kSweeps;
-            cold_40l_p2_ms = (total_p2_us * 1e-3) / kSweeps;
+            cold_40l_ms       = std::chrono::duration<double, std::milli>(c1 - c0).count() / kSweeps;
+            cold_40l_p1_ms    = (total_p1_us * 1e-3) / kSweeps;
+            cold_40l_p2_ms    = (total_p2_us * 1e-3) / kSweeps;
+            cold_40l_l023_ms  = (l023_us * 1e-3) / kSweeps;
+            cold_40l_l2439_ms = (l2439_us * 1e-3) / kSweeps;
         }
     }
 
@@ -220,8 +231,8 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
     std::printf("  Isolated MoE Gate (AVX2) blk.24 iq4_xs : N=1 %.0f us | N=3 %.0f us (P1=%.0f us P2=%.0f us)\n",
                 moe_l24_n1_us, moe_l24_n3_us, moe_l24_p1_us, moe_l24_p2_us);
     std::printf("  Projected 40-Layer MoE (24xL0+16xL24)  : %.1f ms\n", proj_40l_ms);
-    std::printf("  40-Layer Cold MoE Sweep (N=3, 3x avg)  : %.1f ms (P1=%.1f ms P2=%.1f ms)\n",
-                cold_40l_ms, cold_40l_p1_ms, cold_40l_p2_ms);
+    std::printf("  40-Layer Warm-RAM MoE Sweep (N=3, 3x avg): %.1f ms (P1=%.1f P2=%.1f | L0-23=%.1f L24-39=%.1f)\n",
+                cold_40l_ms, cold_40l_p1_ms, cold_40l_p2_ms, cold_40l_l023_ms, cold_40l_l2439_ms);
     std::printf("  [SelfTest] CPU AVX2 Batch MoE N=3      : blk.0 max_err=%.2e | blk.24 max_err=%.2e\n",
                 moe_l0_err, moe_l24_err);
 }
@@ -456,6 +467,15 @@ int main(int argc, char** argv) {
             model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 98304u));
         }
 
+        const std::string hot_freq_path = "hot_freq_qwen4.bin";
+        if (model.load_hot_freq_file(hot_freq_path)) {
+            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(480u, 1150u);
+            if (loaded_hot > 0u) {
+                const float hot_err = model.self_test_static_hot_expert();
+                std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
+            }
+        }
+
         size_t vram_free = 0, vram_total = 0;
         cudaMemGetInfo(&vram_free, &vram_total);
         std::printf("[Engine] Layer-40 MTP GPU Head: %s | VRAM free: %.2f / %.2f GiB\n",
@@ -528,18 +548,46 @@ int main(int argc, char** argv) {
 
                             const auto ra = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
                             const double a_other = ra.avg_verify_ms - (ra.avg_stage_ms + ra.avg_cpu_moe_ms + ra.avg_lm_sync_ms + ra.avg_mtp_ref_ms);
-                            std::printf("  [Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            const double ra_hot_l023 = ra.hot_hit_pct * (40.0 / 24.0);
+                            std::printf("  [Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                                         ra.tok_s, ra.tok_s / std::max(r0.tok_s, 1e-6),
-                                        ra.accept_rate, ra.avg_emitted, ra.avg_draft_k, ra.suffix_pct, ra.avg_uniq_exps,
+                                        ra.accept_rate, ra.avg_emitted, ra.avg_draft_k, ra.suffix_pct, ra.avg_uniq_exps, ra_hot_l023,
                                         ra.avg_draft_ms, ra.avg_verify_ms,
                                         ra.avg_stage_ms, ra.avg_cpu_moe_ms, ra.avg_lm_sync_ms, ra.avg_mtp_ref_ms, a_other);
 
                             const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
                             const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
-                            std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                                        ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps,
+                            const double ras_hot_l023 = ras.hot_hit_pct * (40.0 / 24.0);
+                            std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                        ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras_hot_l023,
                                         ras.avg_draft_ms, ras.avg_verify_ms,
                                         ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
+
+                            if (model.static_hot_expert_count() == 0u) {
+                                model.save_hot_freq_file(hot_freq_path);
+                                const uint32_t built = model.build_static_iq3s_hot_cache(480u, 1150u);
+                                if (built > 0u) {
+                                    const float hot_err = model.self_test_static_hot_expert();
+                                    std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
+
+                                    const auto rh = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                                    const double h_other = rh.avg_verify_ms - (rh.avg_stage_ms + rh.avg_cpu_moe_ms + rh.avg_lm_sync_ms + rh.avg_mtp_ref_ms);
+                                    const double rh_hot_l023 = rh.hot_hit_pct * (40.0 / 24.0);
+                                    std::printf("  [Hot480 Adapt+Suf K<=3] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                                rh.tok_s, rh.tok_s / std::max(r0.tok_s, 1e-6),
+                                                rh.accept_rate, rh.avg_emitted, rh.avg_draft_k, rh.suffix_pct, rh.avg_uniq_exps, rh_hot_l023,
+                                                rh.avg_draft_ms, rh.avg_verify_ms,
+                                                rh.avg_stage_ms, rh.avg_cpu_moe_ms, rh.avg_lm_sync_ms, rh.avg_mtp_ref_ms, h_other);
+
+                                    const auto rhs = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
+                                    const double hs_other = rhs.avg_verify_ms - (rhs.avg_stage_ms + rhs.avg_cpu_moe_ms + rhs.avg_lm_sync_ms + rhs.avg_mtp_ref_ms);
+                                    const double rhs_hot_l023 = rhs.hot_hit_pct * (40.0 / 24.0);
+                                    std::printf("  [Hot480 Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                                                rhs.tok_s, rhs.accept_rate, rhs.avg_emitted, rhs.avg_draft_k, rhs.suffix_pct, rhs.avg_uniq_exps, rhs_hot_l023,
+                                                rhs.avg_draft_ms, rhs.avg_verify_ms,
+                                                rhs.avg_stage_ms, rhs.avg_cpu_moe_ms, rhs.avg_lm_sync_ms, rhs.avg_mtp_ref_ms, hs_other);
+                                }
+                            }
 
                             best_k = 3; // Interactive chat uses Adaptive K<=3 + Suffix Matcher
                         }

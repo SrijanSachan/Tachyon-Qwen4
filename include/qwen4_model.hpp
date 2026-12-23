@@ -154,6 +154,15 @@ public:
     void clear_hot_cache() { hot_arena_.clear(moe_.hot_cache(), stream_); }
     void set_hot_promotions_enabled(bool enabled) noexcept { hot_promotions_enabled_ = enabled; }
 
+    // Strike #1: Static blk.0..23 IQ3_S VRAM Hot-Expert Cache (WDDM-safe, CUDA-Graph-preserving)
+    static constexpr uint32_t kHotLayerLimit = 24u;
+    bool     load_hot_freq_file(const std::string& path);
+    bool     save_hot_freq_file(const std::string& path) const;
+    uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 480u, uint32_t min_free_vram_mib = 1150u);
+    void     clear_static_hot_cache();
+    [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_; }
+    float    self_test_static_hot_expert();
+
 private:
     struct LayerWeights {
         bool is_qsa = false;
@@ -437,6 +446,19 @@ private:
     std::vector<int32_t>      h_draft_vocab_ids_;
     std::vector<uint8_t>      draft_vocab_in_set_;
     int32_t*                  d_draft_vocab_ids_ = nullptr;
+
+    std::array<std::array<int32_t, 256>, kHotLayerLimit>  static_hot_slot_{};
+    std::array<std::array<uint32_t, 256>, kHotLayerLimit> expert_freq_{};
+    uint32_t static_hot_count_      = 0u;
+    size_t   static_hot_gate_bytes_ = 0u;
+    size_t   static_hot_up_bytes_   = 0u;
+    size_t   static_hot_down_bytes_ = 0u;
+    uint8_t* d_static_hot_gate_     = nullptr;
+    uint8_t* d_static_hot_up_       = nullptr;
+    uint8_t* d_static_hot_down_     = nullptr;
+    float*   d_static_hot_in_       = nullptr;
+    float*   d_static_hot_tmp_      = nullptr;
+    float*   d_static_hot_out_      = nullptr;
 };
 
 } // namespace qwen4
