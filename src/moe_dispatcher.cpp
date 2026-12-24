@@ -1019,7 +1019,7 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch(
     const bool use_fused_half = (F % 256u == 0u) && (F <= 2048u) &&
                                 (qd_type == GGML_TYPE_Q8_K) && (n_tokens <= 8u);
     const size_t max_h_chunk  = (H + pool_.num_threads() - 1) / pool_.num_threads();
-    const bool   need_heap_dn = (max_h_chunk > 256u) || (total_evals > 32u);
+    const bool   need_heap_dn = (max_h_chunk > 256u) || (total_evals > 48u);
 
     if (!use_fused_half && batch_swiglu_.size() < static_cast<size_t>(total_evals) * F) {
         batch_swiglu_.resize(static_cast<size_t>(total_evals) * F);
@@ -1264,8 +1264,8 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch(
             const size_t r_end   = std::min<size_t>(H, r_begin + chunk);
             const size_t r_len   = r_end - r_begin;
 
-            const bool use_local_down = (r_len <= 256u && total_evals <= 32u);
-            alignas(64) float local_down[32][256];
+            const bool use_local_down = (r_len <= 256u && total_evals <= 48u);
+            alignas(64) float local_down[48][256];
 
             for (uint32_t idx = 0; idx < num_tasks; ++idx) {
                 const ExpertTask& tk  = tasks[idx];

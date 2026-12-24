@@ -61,6 +61,9 @@ struct LoaderConfig {
     // Only used when mmap_ram_tier == false: attempt VirtualLock on the private DDR5 arena.
     bool lock_ram_arena = false;
 
+    // Sprint E2.3: Skip uploading blk.40.* (Layer-40 MTP) to Tier-1 VRAM when using DFlash2 drafter.
+    bool skip_blk40_vram = false;
+
     // Optional override for tensor-to-tier routing.
     TierClassifierFn classifier = nullptr;
 };

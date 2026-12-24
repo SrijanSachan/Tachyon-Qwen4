@@ -53,11 +53,15 @@ add_library(qwen4_core STATIC
     include/vram_expert_cache.hpp
     include/qwen4_model.hpp
     include/tokenizer.hpp
+    include/dflash2_format.hpp
+    include/dflash2_drafter.hpp
     src/tier_loader.cpp
     src/cpu_pool.cpp
     src/moe_dispatcher.cpp
     src/moe_kernels.cu
     src/gpu_kernels.cu
+    src/dflash2_kernels.cu
+    src/dflash2_drafter.cpp
     src/vram_expert_cache.cpp
     src/qwen4_model.cpp
     src/tokenizer.cpp

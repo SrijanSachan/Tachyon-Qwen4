@@ -339,8 +339,16 @@ void TierLoader::load(const LoaderConfig& config) {
         sh.file_size = static_cast<uint64_t>(fsize.QuadPart);
 
         const int64_t n_tensors = gguf_get_n_tensors(sh.gguf_ctx);
+        bool logged_skip_blk40 = false;
         for (int64_t t = 0; t < n_tensors; ++t) {
             const char* cname = gguf_get_tensor_name(sh.gguf_ctx, t);
+            if (config.skip_blk40_vram && std::strncmp(cname, "blk.40.", 7) == 0) {
+                if (!logged_skip_blk40) {
+                    std::printf("[TierLoader] Skipping blk.40.* VRAM upload (DFlash2 drafter active)\n");
+                    logged_skip_blk40 = true;
+                }
+                continue;
+            }
             ggml_tensor* gt   = ggml_get_tensor(sh.meta_ctx, cname);
             if (!gt) {
                 unload();

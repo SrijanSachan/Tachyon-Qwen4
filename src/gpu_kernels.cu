@@ -1920,6 +1920,8 @@ void gpu_matvec_batch(
         case 2: launch_matvec_batch_t<2>(d_weight, wtype, d_x_batch, d_y_batch, in_dim, stride, out_dim, scale, accumulate, stream); break;
         case 3: launch_matvec_batch_t<3>(d_weight, wtype, d_x_batch, d_y_batch, in_dim, stride, out_dim, scale, accumulate, stream); break;
         case 4: launch_matvec_batch_t<4>(d_weight, wtype, d_x_batch, d_y_batch, in_dim, stride, out_dim, scale, accumulate, stream); break;
+        case 5: launch_matvec_batch_t<5>(d_weight, wtype, d_x_batch, d_y_batch, in_dim, stride, out_dim, scale, accumulate, stream); break;
+        case 6: launch_matvec_batch_t<6>(d_weight, wtype, d_x_batch, d_y_batch, in_dim, stride, out_dim, scale, accumulate, stream); break;
         default:
             for (uint32_t t = 0; t < batch_n; ++t) {
                 gpu_matvec(d_weight, wtype, d_x_batch + static_cast<size_t>(t) * stride,
@@ -2375,7 +2377,7 @@ void gpu_hc_up_gated_mix_batch(
     float        mix_scale,
     cudaStream_t stream
 ) {
-    if (wtype == GGML_TYPE_Q8_0 && hc_count == 4u && batch_n >= 1u && batch_n <= 4u) {
+    if (wtype == GGML_TYPE_Q8_0 && hc_count == 4u && batch_n >= 1u && batch_n <= 6u) {
         dim3 grid((hidden_dim + 3u) / 4u, batch_n);
         hc_up_gated_mix_q8_0_batch_kernel<<<grid, 128u, 0, stream>>>(
             static_cast<const uint8_t*>(d_hc_up_weight),
@@ -2398,12 +2400,14 @@ void gpu_fused_gate_up_swiglu_batch(
     cudaStream_t stream
 ) {
     if (gtype == GGML_TYPE_Q8_0 && utype == GGML_TYPE_Q8_0 &&
-        (in_dim % 32u == 0u) && batch_n >= 1u && batch_n <= 4u) {
+        (in_dim % 32u == 0u) && batch_n >= 1u && batch_n <= 6u) {
         switch (batch_n) {
             case 1: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<1><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
             case 2: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<2><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
             case 3: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<3><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
             case 4: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<4><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
+            case 5: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<5><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
+            case 6: fused_gate_up_swiglu_q8_0_fp32_batch_kernel<6><<<out_dim, 128u, 0, stream>>>(static_cast<const uint8_t*>(d_gate_w), static_cast<const uint8_t*>(d_up_w), d_x_batch, d_swiglu_out, in_dim, out_dim); break;
         }
         return;
     }

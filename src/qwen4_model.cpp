@@ -196,49 +196,59 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
         lw.moe_exps.down_exps = require_tensor(loader, p + "ffn_down_exps.weight");
     }
 
-    mtp_.nextn_enorm        = loader.find_tensor("blk.40.nextn.enorm.weight");
-    mtp_.nextn_hnorm        = loader.find_tensor("blk.40.nextn.hnorm.weight");
-    mtp_.nextn_eh_proj      = loader.find_tensor("blk.40.nextn.eh_proj.weight");
-    mtp_.nextn_hc_head_norm = loader.find_tensor("blk.40.nextn.hc_head_norm.weight");
-    mtp_.nextn_hc_head_down = loader.find_tensor("blk.40.nextn.hc_head_down.weight");
-    mtp_.nextn_hc_head_up   = loader.find_tensor("blk.40.nextn.hc_head_up.weight");
+    if (cfg_.drafter_mode == DrafterMode::DFlash2) {
+        mtp_ready_ = false;
+        dflash2_   = std::make_unique<DFlash2Drafter>();
+        dflash2_ready_ = dflash2_->load(cfg_.dflash2_path, stream_);
+        if (!dflash2_ready_) {
+            dflash2_.reset();
+            throw std::runtime_error("Failed to load DFlash2 drafter from: " + cfg_.dflash2_path);
+        }
+    } else {
+        mtp_.nextn_enorm        = loader.find_tensor("blk.40.nextn.enorm.weight");
+        mtp_.nextn_hnorm        = loader.find_tensor("blk.40.nextn.hnorm.weight");
+        mtp_.nextn_eh_proj      = loader.find_tensor("blk.40.nextn.eh_proj.weight");
+        mtp_.nextn_hc_head_norm = loader.find_tensor("blk.40.nextn.hc_head_norm.weight");
+        mtp_.nextn_hc_head_down = loader.find_tensor("blk.40.nextn.hc_head_down.weight");
+        mtp_.nextn_hc_head_up   = loader.find_tensor("blk.40.nextn.hc_head_up.weight");
 
-    mtp_.hc_attn_norm        = loader.find_tensor("blk.40.hc_attn_norm.weight");
-    mtp_.hc_attn_down_inject = loader.find_tensor("blk.40.hc_attn_down_inject.weight");
-    mtp_.hc_attn_up          = loader.find_tensor("blk.40.hc_attn_up.weight");
-    mtp_.hc_ffn_norm         = loader.find_tensor("blk.40.hc_ffn_norm.weight");
-    mtp_.hc_ffn_down_inject  = loader.find_tensor("blk.40.hc_ffn_down_inject.weight");
-    mtp_.hc_ffn_up           = loader.find_tensor("blk.40.hc_ffn_up.weight");
+        mtp_.hc_attn_norm        = loader.find_tensor("blk.40.hc_attn_norm.weight");
+        mtp_.hc_attn_down_inject = loader.find_tensor("blk.40.hc_attn_down_inject.weight");
+        mtp_.hc_attn_up          = loader.find_tensor("blk.40.hc_attn_up.weight");
+        mtp_.hc_ffn_norm         = loader.find_tensor("blk.40.hc_ffn_norm.weight");
+        mtp_.hc_ffn_down_inject  = loader.find_tensor("blk.40.hc_ffn_down_inject.weight");
+        mtp_.hc_ffn_up           = loader.find_tensor("blk.40.hc_ffn_up.weight");
 
-    mtp_.attn_q      = loader.find_tensor("blk.40.attn_q.weight");
-    mtp_.attn_k      = loader.find_tensor("blk.40.attn_k.weight");
-    mtp_.attn_v      = loader.find_tensor("blk.40.attn_v.weight");
-    mtp_.attn_q_norm = loader.find_tensor("blk.40.attn_q_norm.weight");
-    mtp_.attn_k_norm = loader.find_tensor("blk.40.attn_k_norm.weight");
-    mtp_.attn_output = loader.find_tensor("blk.40.attn_output.weight");
+        mtp_.attn_q      = loader.find_tensor("blk.40.attn_q.weight");
+        mtp_.attn_k      = loader.find_tensor("blk.40.attn_k.weight");
+        mtp_.attn_v      = loader.find_tensor("blk.40.attn_v.weight");
+        mtp_.attn_q_norm = loader.find_tensor("blk.40.attn_q_norm.weight");
+        mtp_.attn_k_norm = loader.find_tensor("blk.40.attn_k_norm.weight");
+        mtp_.attn_output = loader.find_tensor("blk.40.attn_output.weight");
 
-    mtp_.ffn_gate_inp       = loader.find_tensor("blk.40.ffn_gate_inp.weight");
-    mtp_.ffn_gate_inp_shexp = loader.find_tensor("blk.40.ffn_gate_inp_shexp.weight");
-    mtp_.ffn_gate_shexp     = loader.find_tensor("blk.40.ffn_gate_shexp.weight");
-    mtp_.ffn_up_shexp       = loader.find_tensor("blk.40.ffn_up_shexp.weight");
-    mtp_.ffn_down_shexp     = loader.find_tensor("blk.40.ffn_down_shexp.weight");
-    mtp_.ffn_gate_exps      = loader.find_tensor("blk.40.ffn_gate_exps.weight");
-    mtp_.ffn_up_exps        = loader.find_tensor("blk.40.ffn_up_exps.weight");
-    mtp_.ffn_down_exps      = loader.find_tensor("blk.40.ffn_down_exps.weight");
+        mtp_.ffn_gate_inp       = loader.find_tensor("blk.40.ffn_gate_inp.weight");
+        mtp_.ffn_gate_inp_shexp = loader.find_tensor("blk.40.ffn_gate_inp_shexp.weight");
+        mtp_.ffn_gate_shexp     = loader.find_tensor("blk.40.ffn_gate_shexp.weight");
+        mtp_.ffn_up_shexp       = loader.find_tensor("blk.40.ffn_up_shexp.weight");
+        mtp_.ffn_down_shexp     = loader.find_tensor("blk.40.ffn_down_shexp.weight");
+        mtp_.ffn_gate_exps      = loader.find_tensor("blk.40.ffn_gate_exps.weight");
+        mtp_.ffn_up_exps        = loader.find_tensor("blk.40.ffn_up_exps.weight");
+        mtp_.ffn_down_exps      = loader.find_tensor("blk.40.ffn_down_exps.weight");
 
-    mtp_ready_ = mtp_.nextn_enorm && mtp_.nextn_hnorm && mtp_.nextn_eh_proj &&
-                 mtp_.nextn_hc_head_norm && mtp_.nextn_hc_head_down && mtp_.nextn_hc_head_up &&
-                 mtp_.hc_attn_norm && mtp_.hc_attn_down_inject && mtp_.hc_attn_up &&
-                 mtp_.hc_ffn_norm && mtp_.hc_ffn_down_inject && mtp_.hc_ffn_up &&
-                 mtp_.attn_q && mtp_.attn_k && mtp_.attn_v &&
-                 mtp_.attn_q_norm && mtp_.attn_k_norm && mtp_.attn_output &&
-                 mtp_.ffn_gate_inp && mtp_.ffn_gate_inp_shexp &&
-                 mtp_.ffn_gate_shexp && mtp_.ffn_up_shexp && mtp_.ffn_down_shexp &&
-                 mtp_.ffn_gate_exps && mtp_.ffn_up_exps && mtp_.ffn_down_exps &&
-                 mtp_.ffn_gate_exps->tier == MemoryTier::Tier1_VRAM &&
-                 mtp_.ffn_gate_exps->dtype == GGML_TYPE_Q4_K &&
-                 mtp_.ffn_up_exps->dtype == GGML_TYPE_Q4_K &&
-                 mtp_.ffn_down_exps->dtype == GGML_TYPE_Q4_K;
+        mtp_ready_ = mtp_.nextn_enorm && mtp_.nextn_hnorm && mtp_.nextn_eh_proj &&
+                     mtp_.nextn_hc_head_norm && mtp_.nextn_hc_head_down && mtp_.nextn_hc_head_up &&
+                     mtp_.hc_attn_norm && mtp_.hc_attn_down_inject && mtp_.hc_attn_up &&
+                     mtp_.hc_ffn_norm && mtp_.hc_ffn_down_inject && mtp_.hc_ffn_up &&
+                     mtp_.attn_q && mtp_.attn_k && mtp_.attn_v &&
+                     mtp_.attn_q_norm && mtp_.attn_k_norm && mtp_.attn_output &&
+                     mtp_.ffn_gate_inp && mtp_.ffn_gate_inp_shexp &&
+                     mtp_.ffn_gate_shexp && mtp_.ffn_up_shexp && mtp_.ffn_down_shexp &&
+                     mtp_.ffn_gate_exps && mtp_.ffn_up_exps && mtp_.ffn_down_exps &&
+                     mtp_.ffn_gate_exps->tier == MemoryTier::Tier1_VRAM &&
+                     mtp_.ffn_gate_exps->dtype == GGML_TYPE_Q4_K &&
+                     mtp_.ffn_up_exps->dtype == GGML_TYPE_Q4_K &&
+                     mtp_.ffn_down_exps->dtype == GGML_TYPE_Q4_K;
+    }
 
     alloc_dev(d_streams_4x_,    hc_dim,               "d_streams_4x");
     alloc_dev(d_hc_norm_,       hc_dim,               "d_hc_norm");
@@ -281,6 +291,32 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
         alloc_dev(d_mtp_e_norm_,     H,        "d_mtp_e_norm");
         alloc_dev(d_mtp_h_norm_,     hc_dim,   "d_mtp_h_norm");
         alloc_dev(d_mtp_eh_4x4096_,  4 * 4096, "d_mtp_eh_4x4096");
+    }
+
+    if (dflash2_ready_) {
+        alloc_dev(d_dflash2_mask_embd_, H, "d_dflash2_mask_embd");
+        alloc_dev(d_dflash2_taps_,      static_cast<size_t>(kMaxVerifyBatch) * 5u * H, "d_dflash2_taps");
+        alloc_dev(d_dflash2_blk_embd_,  static_cast<size_t>(8u) * H, "d_dflash2_blk_embd");
+        alloc_dev(d_dflash2_h_final_,   static_cast<size_t>(8u) * H, "d_dflash2_h_final");
+        alloc_dev(d_dflash2_h_sel_,     static_cast<size_t>(7u) * dflash2_->header().selector_rank, "d_dflash2_h_sel");
+        alloc_dev(d_dflash2_topk_ids_,   static_cast<size_t>(7u) * 16u, "d_dflash2_topk_ids");
+        alloc_dev(d_dflash2_topk_vals_,  static_cast<size_t>(7u) * 16u, "d_dflash2_topk_vals");
+        alloc_dev(d_dflash2_stage_ids_,   static_cast<size_t>(7u) * 64u * 16u, "d_dflash2_stage_ids");
+        alloc_dev(d_dflash2_stage_vals_,  static_cast<size_t>(7u) * 64u * 16u, "d_dflash2_stage_vals");
+        alloc_dev(d_dflash2_stage_lse_m_, static_cast<size_t>(7u) * 64u, "d_dflash2_stage_lse_m");
+        alloc_dev(d_dflash2_stage_lse_s_, static_cast<size_t>(7u) * 64u, "d_dflash2_stage_lse_s");
+        alloc_dev(d_dflash2_row_lse_,     static_cast<size_t>(7u), "d_dflash2_row_lse");
+        alloc_pinned(h_dflash2_topk_ids_,  static_cast<size_t>(7u) * 16u, "h_dflash2_topk_ids");
+        alloc_pinned(h_dflash2_row_lse_,   static_cast<size_t>(7u), "h_dflash2_row_lse");
+        verify_cost_.flat_draft_cost = true;
+        verify_cost_.draft_delta     = 0.08f;
+        alloc_pinned(h_dflash2_topk_vals_, static_cast<size_t>(7u) * 16u, "h_dflash2_topk_vals");
+        alloc_pinned(h_dflash2_h_sel_,     static_cast<size_t>(7u) * dflash2_->header().selector_rank, "h_dflash2_h_sel");
+        gpu_embed_lookup(token_embd_->data, token_embd_->dtype,
+                         static_cast<int32_t>(dflash2_->header().mask_token_id), H, d_dflash2_mask_embd_, stream_);
+    }
+
+    if (mtp_ready_ || dflash2_ready_) {
 
         alloc_dev(d_batch_streams_4x_,    kMaxVerifyBatch * hc_dim,               "d_batch_streams_4x");
         alloc_dev(d_batch_saved_H_,       kMaxVerifyBatch * hc_dim,               "d_batch_saved_H");
@@ -372,6 +408,17 @@ Qwen4Model::~Qwen4Model() {
     free_dev(d_mtp_prev_H_);          free_dev(d_mtp_streams_4x_);
     free_dev(d_mtp_e_raw_);           free_dev(d_mtp_e_norm_);
     free_dev(d_mtp_h_norm_);          free_dev(d_mtp_eh_4x4096_);
+    free_dev(d_dflash2_mask_embd_);   free_dev(d_dflash2_taps_);
+    free_dev(d_dflash2_blk_embd_);    free_dev(d_dflash2_h_final_);
+    free_dev(d_dflash2_h_sel_);       free_dev(d_dflash2_logits_);
+    free_dev(d_dflash2_topk_ids_);    free_dev(d_dflash2_topk_vals_);
+    free_dev(d_dflash2_stage_ids_);   free_dev(d_dflash2_stage_vals_);
+    free_dev(d_dflash2_stage_lse_m_); free_dev(d_dflash2_stage_lse_s_);
+    free_dev(d_dflash2_row_lse_);
+    free_pinned(h_dflash2_topk_ids_); free_pinned(h_dflash2_topk_vals_);
+    free_pinned(h_dflash2_row_lse_);
+    free_pinned(h_dflash2_h_sel_);
+    dflash2_.reset();
     free_dev(d_batch_streams_4x_);    free_dev(d_batch_saved_H_);
     free_dev(d_batch_hc_norm_);       free_dev(d_batch_hc_down_260_);
     free_dev(d_batch_hc_up_4x_);      free_dev(d_batch_branch_in_);
@@ -429,6 +476,7 @@ void Qwen4Model::reset_state() {
     check_cuda_m(cudaStreamSynchronize(stream_), "sync reset_state");
     suffix_matcher_.reset();
     reflex_bandit_.reset();
+    if (dflash2_ready_) dflash2_->reset_state(stream_);
     if (!h_draft_vocab_ids_.empty() && draft_base_count_ < h_draft_vocab_ids_.size()) {
         for (uint32_t i = 0; i < kDraftContextSlots; ++i) {
             const int32_t old_id = h_draft_vocab_ids_[draft_base_count_ + i];
@@ -1128,6 +1176,12 @@ void Qwen4Model::init_draft_vocab(const std::vector<int32_t>& base_ids) {
     draft_base_count_ = static_cast<uint32_t>(h_draft_vocab_ids_.size());
     h_draft_vocab_ids_.resize(static_cast<size_t>(draft_base_count_) + kDraftContextSlots, -1);
 
+    if (dflash2_ready_ && h_draft_vocab_ids_.size() > dflash2_logits_vocab_cap_) {
+        free_dev(d_dflash2_logits_);
+        dflash2_logits_vocab_cap_ = static_cast<uint32_t>(h_draft_vocab_ids_.size());
+        alloc_dev(d_dflash2_logits_, static_cast<size_t>(7u) * dflash2_logits_vocab_cap_, "d_dflash2_logits");
+    }
+
     alloc_dev(d_draft_vocab_ids_, h_draft_vocab_ids_.size(), "d_draft_vocab_ids");
     check_cuda_m(
         cudaMemcpyAsync(d_draft_vocab_ids_, h_draft_vocab_ids_.data(),
@@ -1537,6 +1591,10 @@ void Qwen4Model::forward_verify_batch(
                                  d_batch_hc_down_260_, d_batch_hc_up_4x_, 256, hc_dim, n_tokens, 1.0f, false, stream_, 260);
                 gpu_hc_gated_mix_batch(d_batch_hc_norm_, d_batch_hc_up_4x_, d_batch_branch_in_, H, n_tokens, af.hc_mix_scale, stream_);
             }
+            // Sprint E2.3: Exact DFlash2 target taps at layers [20, 24, 28, 32, 36] (target_layer_ids = [19,23,27,31,35])
+            if (dflash2_ready_ && l >= 20u && l <= 36u && ((l - 20u) % 4u) == 0u) {
+                dflash2_scatter_tap_batch(d_batch_branch_in_, d_dflash2_taps_, n_tokens, (l - 20u) / 4u, H, stream_);
+            }
         };
 
         auto emit_moe_pre_and_stage = [&]() {
@@ -1622,7 +1680,9 @@ void Qwen4Model::forward_verify_batch(
                     (save_snapshots && n_tokens > 1) ? snapshots_[0].d_ssm_states[l] : nullptr,
                     (save_snapshots && n_tokens > 2) ? snapshots_[1].d_ssm_states[l] : nullptr,
                     (save_snapshots && n_tokens > 3) ? snapshots_[2].d_ssm_states[l] : nullptr,
-                    n_tokens, cfg_.rms_eps, af.gdn_tiled_qk, af.gdn_sigmoid_gate, af.gdn_swap_ba, stream_
+                    n_tokens, cfg_.rms_eps, af.gdn_tiled_qk, af.gdn_sigmoid_gate, af.gdn_swap_ba, stream_,
+                    (save_snapshots && n_tokens > 4) ? snapshots_[3].d_ssm_states[l] : nullptr,
+                    (save_snapshots && n_tokens > 5) ? snapshots_[4].d_ssm_states[l] : nullptr
                 );
                 gpu_matvec_batch(lw.ssm_out->data, lw.ssm_out->dtype, d_batch_attn_tmp_4096_, d_batch_branch_out_, 4096, H, n_tokens, 1.0f, false, stream_);
                 emit_moe_pre_and_stage();
@@ -1910,7 +1970,7 @@ int32_t Qwen4Model::prefill_with_mtp(
     const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
 
-    if (!mtp_ready_) {
+    if (!mtp_ready_ && !dflash2_ready_) {
         uint32_t pos = 0;
         for (int32_t tid : prompt_ids) {
             next_tok = forward_token(tid, pos++, sampler).next_token_id;
@@ -1930,22 +1990,26 @@ int32_t Qwen4Model::prefill_with_mtp(
                 dummy_u, dummy_t
             );
 
-            if (start > 0) {
-                mtp_forward_step(d_mtp_prev_H_, prompt_ids[start], static_cast<uint32_t>(start - 1), false, sampler);
-            }
-            for (uint32_t j = 0; j + 1 < n; ++j) {
-                mtp_forward_step(
-                    d_batch_saved_H_ + static_cast<size_t>(j) * hc_dim,
-                    prompt_ids[start + j + 1],
-                    static_cast<uint32_t>(start + j),
-                    false, sampler
+            if (dflash2_ready_) {
+                dflash2_->ingest_context_taps(d_dflash2_taps_, n, static_cast<uint32_t>(start), stream_);
+            } else {
+                if (start > 0) {
+                    mtp_forward_step(d_mtp_prev_H_, prompt_ids[start], static_cast<uint32_t>(start - 1), false, sampler);
+                }
+                for (uint32_t j = 0; j + 1 < n; ++j) {
+                    mtp_forward_step(
+                        d_batch_saved_H_ + static_cast<size_t>(j) * hc_dim,
+                        prompt_ids[start + j + 1],
+                        static_cast<uint32_t>(start + j),
+                        false, sampler
+                    );
+                }
+                check_cuda_m(
+                    cudaMemcpyAsync(d_mtp_prev_H_, d_batch_saved_H_ + static_cast<size_t>(n - 1) * hc_dim,
+                                    hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                    "prefill save d_mtp_prev_H"
                 );
             }
-            check_cuda_m(
-                cudaMemcpyAsync(d_mtp_prev_H_, d_batch_saved_H_ + static_cast<size_t>(n - 1) * hc_dim,
-                                hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
-                "prefill save d_mtp_prev_H"
-            );
 
             if (is_last) {
                 if (sampler.temperature <= 0.0f) {
@@ -1986,12 +2050,13 @@ int32_t Qwen4Model::continue_prefill_with_mtp(
 
     suffix_matcher_.ingest_batch(delta_ids.data(), delta_ids.size());
     for (int32_t tid : delta_ids) register_draft_context_token(tid);
+    reflex_bandit_.soften_for_new_turn();
 
     const auto     t0       = std::chrono::steady_clock::now();
     const uint32_t base_pos = pos_inout;
     int32_t        next_tok = 0;
 
-    if (!mtp_ready_) {
+    if (!mtp_ready_ && !dflash2_ready_) {
         uint32_t pos = base_pos;
         for (int32_t tid : delta_ids) {
             next_tok = forward_token(tid, pos++, sampler).next_token_id;
@@ -2012,22 +2077,26 @@ int32_t Qwen4Model::continue_prefill_with_mtp(
                 dummy_u, dummy_t
             );
 
-            if (cur_pos > 0u) {
-                mtp_forward_step(d_mtp_prev_H_, delta_ids[start], cur_pos - 1u, false, sampler);
-            }
-            for (uint32_t j = 0; j + 1 < n; ++j) {
-                mtp_forward_step(
-                    d_batch_saved_H_ + static_cast<size_t>(j) * hc_dim,
-                    delta_ids[start + j + 1],
-                    cur_pos + j,
-                    false, sampler
+            if (dflash2_ready_) {
+                dflash2_->ingest_context_taps(d_dflash2_taps_, n, cur_pos, stream_);
+            } else {
+                if (cur_pos > 0u) {
+                    mtp_forward_step(d_mtp_prev_H_, delta_ids[start], cur_pos - 1u, false, sampler);
+                }
+                for (uint32_t j = 0; j + 1 < n; ++j) {
+                    mtp_forward_step(
+                        d_batch_saved_H_ + static_cast<size_t>(j) * hc_dim,
+                        delta_ids[start + j + 1],
+                        cur_pos + j,
+                        false, sampler
+                    );
+                }
+                check_cuda_m(
+                    cudaMemcpyAsync(d_mtp_prev_H_, d_batch_saved_H_ + static_cast<size_t>(n - 1) * hc_dim,
+                                    hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                    "continue_prefill save d_mtp_prev_H"
                 );
             }
-            check_cuda_m(
-                cudaMemcpyAsync(d_mtp_prev_H_, d_batch_saved_H_ + static_cast<size_t>(n - 1) * hc_dim,
-                                hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
-                "continue_prefill save d_mtp_prev_H"
-            );
 
             if (is_last) {
                 if (sampler.temperature <= 0.0f) {
@@ -2052,22 +2121,92 @@ int32_t Qwen4Model::continue_prefill_with_mtp(
     return next_tok;
 }
 
+void ReflexBandit::soften_for_new_turn() noexcept {
+    for (uint32_t a = 0u; a < kMaxArms; ++a) {
+        reward_mass[a] *= 0.5f;
+        pull_count[a]  *= 0.5f;
+    }
+    quiet_rounds   = 0u;
+    probe_interval = 4u;
+    accept_ema     = std::max(accept_ema, 0.45f);
+}
+
 uint32_t ReflexBandit::select_k_cap(uint32_t max_k, const VerifyCostProfile& cost) noexcept {
-    const uint32_t k_hi = std::min<uint32_t>(max_k, 3u);
+    const uint32_t k_hi = std::min<uint32_t>(max_k, kMaxArms - 1u);
     if (k_hi == 0u) return 0u;
 
-    // Absorbing-refusal wakeup probe: exponentially back off 4 -> 8 -> 16 -> 32 -> 64
+    // DFlash2 flat 1-pass mode: restrict bandit to 3 fast-converging macro caps {0, min(3, k_hi), k_hi}
+    if (cost.flat_draft_cost) {
+        const uint32_t arm_mid = std::min<uint32_t>(3u, k_hi);
+
+        // Wakeup probe runs FIRST, caps backoff at 8 rounds, and returns k_hi (5u)
+        if (quiet_rounds >= probe_interval) {
+            quiet_rounds   = 0u;
+            probe_interval = std::min<uint32_t>(8u, probe_interval * 2u);
+            return k_hi;
+        }
+
+        // Warmup: give k_hi (5u) 3 pulls first, arm_mid (3u) 1 pull; never allow K=0 unless accept_ema < 0.18
+        if (arm_pulls[k_hi] < 3u) return k_hi;
+        if (k_hi > arm_mid && arm_pulls[arm_mid] < 1u) return arm_mid;
+        if (arm_pulls[0u] == 0u && total_rounds >= 10u && accept_ema < 0.18f) return 0u;
+
+        // Gate K=0 strictly ineligible whenever accept_ema >= 0.18f
+        const bool allow_k0 = (total_rounds >= 10u && accept_ema < 0.18f);
+
+        uint32_t cand_arms[3]{};
+        uint32_t n_cands = 0u;
+        if (allow_k0) cand_arms[n_cands++] = 0u;
+        if (k_hi > arm_mid) cand_arms[n_cands++] = arm_mid;
+        cand_arms[n_cands++] = k_hi;
+
+        float total_c = 0.0f, sum_mean = 0.0f, global_best = 0.0f;
+        uint32_t n_pulled = 0u;
+        for (uint32_t i = 0u; i < n_cands; ++i) {
+            const uint32_t k = cand_arms[i];
+            if (pull_count[k] >= 1e-4f) {
+                const float m = reward_mass[k] / pull_count[k];
+                total_c     += pull_count[k];
+                sum_mean    += m;
+                global_best  = std::max(global_best, m);
+                ++n_pulled;
+            }
+        }
+        const float mean_obs = (n_pulled > 0u) ? (sum_mean / static_cast<float>(n_pulled)) : 1.0f;
+        const float log_term = std::log(total_c + 2.0f);
+        uint32_t best_k = k_hi;
+        float best_score = -1.0f;
+        for (uint32_t i = 0u; i < n_cands; ++i) {
+            const uint32_t k = cand_arms[i];
+            float score = 0.0f;
+            if (pull_count[k] < 1e-4f) {
+                float e_emit = 1.0f, p_pow = 1.0f;
+                for (uint32_t j = 1u; j <= k; ++j) { p_pow *= accept_ema; e_emit += p_pow; }
+                const float t_rel = cost.c_w[k + 1] + (k > 0u ? cost.draft_delta : 0.0f);
+                score = mean_obs * (e_emit / std::max(t_rel, 1e-4f));
+            } else {
+                const float m = reward_mass[k] / pull_count[k];
+                score = m + 0.05f * global_best * std::sqrt(log_term / (pull_count[k] + 0.25f));
+            }
+            if (score > best_score) { best_score = score; best_k = k; }
+        }
+        return best_k;
+    }
+
+    // Absorbing-refusal wakeup probe (MTP mode): exponentially back off 4 -> 8 -> 16 -> 32 -> 64
     if (quiet_rounds >= probe_interval) {
         quiet_rounds   = 0u;
         probe_interval = std::min<uint32_t>(64u, probe_interval * 2u);
         return 1u;
     }
 
-    // Warm exploration: pull K=min(2, k_hi) -> 1 -> 3 first; K=0 only when acceptance is low or cost is high
+    // Warm exploration: pull K=min(2, k_hi) -> 1 -> 3 -> 4 -> 5 first; K=0 only when acceptance is low or cost is high
     const uint32_t first_arm = std::min<uint32_t>(2u, k_hi);
     if (arm_pulls[first_arm] == 0u) return first_arm;
     if (k_hi >= 1u && arm_pulls[1u] == 0u) return 1u;
     if (k_hi >= 3u && arm_pulls[3u] == 0u) return 3u;
+    if (k_hi >= 4u && arm_pulls[4u] == 0u) return 4u;
+    if (k_hi >= 5u && arm_pulls[5u] == 0u) return 5u;
     if (arm_pulls[0u] == 0u &&
         (accept_ema < 0.30f || (cost.c_w[2] - 1.0f + cost.draft_delta) > accept_ema)) {
         return 0u;
@@ -2100,7 +2239,8 @@ uint32_t ReflexBandit::select_k_cap(uint32_t max_k, const VerifyCostProfile& cos
                 p_pow  *= accept_ema;
                 e_emit += p_pow;
             }
-            const float t_rel = cost.c_w[k + 1] + static_cast<float>(k) * cost.draft_delta;
+            const float t_rel = cost.c_w[k + 1] +
+                (cost.flat_draft_cost ? (k > 0u ? cost.draft_delta : 0.0f) : (static_cast<float>(k) * cost.draft_delta));
             score = mean_obs * (e_emit / std::max(t_rel, 1e-4f));
         } else {
             const float mean_k    = reward_mass[k] / pull_count[k];
@@ -2118,11 +2258,16 @@ uint32_t ReflexBandit::select_k_cap(uint32_t max_k, const VerifyCostProfile& cos
 void ReflexBandit::observe(uint32_t k_offered, uint32_t accepted, uint32_t emitted, double round_wall_ms) noexcept {
     const uint32_t arm = std::min<uint32_t>(k_offered, kMaxArms - 1u);
     const float    r_t = static_cast<float>(emitted) / static_cast<float>(std::max(round_wall_ms * 1e-3, 1e-5));
-    // Soft-decay unpulled arms (0.98) so cold-mmap Turn-1 pulls fade out; pulled arm uses kGamma (0.90)
-    for (uint32_t a = 0u; a < kMaxArms; ++a) {
-        if (a != arm) {
-            reward_mass[a] *= 0.98f;
-            pull_count[a]  *= 0.98f;
+    // Only soft-decay other pulled arms on active speculative rounds (k_offered > 0),
+    // with a ratio-preserving 0.05f floor so absorbing-refusal quiet rounds never inflate UCB bonus.
+    if (k_offered > 0u) {
+        for (uint32_t a = 0u; a < kMaxArms; ++a) {
+            if (a != arm && pull_count[a] > 1e-4f) {
+                const float new_c = std::max(0.05f, pull_count[a] * 0.95f);
+                const float scale = new_c / pull_count[a];
+                pull_count[a]   = new_c;
+                reward_mass[a] *= scale;
+            }
         }
     }
     reward_mass[arm] = kGamma * reward_mass[arm] + r_t;
@@ -2146,7 +2291,7 @@ void ReflexBandit::observe(uint32_t k_offered, uint32_t accepted, uint32_t emitt
 VerifyCostProfile Qwen4Model::calibrate_verify_cost() {
     reset_state();
     constexpr uint32_t kSeedLen = 4u;
-    const int32_t seed_toks[kSeedLen] = { 100, 200, 300, 400 };
+    const int32_t seed_toks[6] = { 100, 200, 300, 400, 500, 600 };
     uint32_t dummy_u = 0u, dummy_t = 0u;
     const uint32_t hc_dim = cfg_.hc_count * cfg_.hidden_dim;
 
@@ -2160,9 +2305,11 @@ VerifyCostProfile Qwen4Model::calibrate_verify_cost() {
     }
     check_cuda_m(cudaStreamSynchronize(stream_), "calibrate seed sync");
 
-    float t_w[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    for (uint32_t w = 1u; w <= 4u; ++w) {
-        for (uint32_t wu = 0u; wu < 2u; ++wu) {
+    const uint32_t max_w = dflash2_ready_ ? kMaxVerifyBatch : 4u;
+    float t_w[7] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t w = 1u; w <= max_w; ++w) {
+        const uint32_t n_warm = (w == 1u) ? 4u : 2u;
+        for (uint32_t wu = 0u; wu < n_warm; ++wu) {
             forward_verify_batch(seed_toks, w, kSeedLen, false, LogitMode::All, dummy_u, dummy_t);
             check_cuda_m(cudaStreamSynchronize(stream_), "calibrate warmup sync");
         }
@@ -2176,8 +2323,63 @@ VerifyCostProfile Qwen4Model::calibrate_verify_cost() {
         t_w[w] = static_cast<float>(std::chrono::duration<double, std::milli>(t1 - t0).count() / 4.0);
     }
 
-    float draft_ms = 0.0f;
-    if (mtp_ready_) {
+    float draft_ms = 0.0f, df2_blk_ms = 0.0f, df2_lm_ms = 0.0f, df2_topk_ms = 0.0f, df2_sel_ms = 0.0f;
+    if (dflash2_ready_ && d_draft_vocab_ids_) {
+        const uint32_t v_act = static_cast<uint32_t>(h_draft_vocab_ids_.size());
+        cudaEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr, e3 = nullptr;
+        check_cuda_m(cudaEventCreate(&e0), "cal e0");
+        check_cuda_m(cudaEventCreate(&e1), "cal e1");
+        check_cuda_m(cudaEventCreate(&e2), "cal e2");
+        check_cuda_m(cudaEventCreate(&e3), "cal e3");
+
+        auto run_df2_draft = [&](bool record) {
+            gpu_embed_lookup(token_embd_->data, token_embd_->dtype, seed_toks[kSeedLen - 1u], cfg_.hidden_dim, d_branch_in_, stream_);
+            dflash2_fill_block_mask_embd(d_branch_in_, d_dflash2_mask_embd_, d_dflash2_blk_embd_, cfg_.hidden_dim, 8u, stream_);
+            if (record) check_cuda_m(cudaEventRecord(e0, stream_), "cal rec e0");
+            dflash2_->forward_block(d_dflash2_blk_embd_, 8u, kSeedLen, d_dflash2_h_final_, d_dflash2_h_sel_, stream_);
+            if (record) check_cuda_m(cudaEventRecord(e1, stream_), "cal rec e1");
+            gpu_q6k_indexed_matvec_batch(
+                output_weight_->data, output_weight_->nb[1],
+                d_draft_vocab_ids_, d_dflash2_h_final_ + cfg_.hidden_dim, d_dflash2_logits_,
+                cfg_.hidden_dim, v_act, kMaxDraftK, stream_
+            );
+            if (record) check_cuda_m(cudaEventRecord(e2, stream_), "cal rec e2");
+            dflash2_topk16_rows(
+                d_dflash2_logits_, d_draft_vocab_ids_,
+                d_dflash2_topk_ids_, d_dflash2_topk_vals_,
+                v_act, kMaxDraftK, stream_, d_dflash2_stage_ids_, d_dflash2_stage_vals_
+            );
+            if (record) check_cuda_m(cudaEventRecord(e3, stream_), "cal rec e3");
+            check_cuda_m(cudaMemcpyAsync(h_dflash2_topk_ids_,  d_dflash2_topk_ids_,  kMaxDraftK * 16u * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "cal df2 ids");
+            check_cuda_m(cudaMemcpyAsync(h_dflash2_topk_vals_, d_dflash2_topk_vals_, kMaxDraftK * 16u * sizeof(float),   cudaMemcpyDeviceToHost, stream_), "cal df2 vals");
+            check_cuda_m(cudaMemcpyAsync(h_dflash2_h_sel_,     d_dflash2_h_sel_,     kMaxDraftK * dflash2_->header().selector_rank * sizeof(float), cudaMemcpyDeviceToHost, stream_), "cal df2 hsel");
+            check_cuda_m(cudaStreamSynchronize(stream_), "cal df2 sync");
+            int32_t dt[kMaxDraftK]{};
+            const auto ts0 = std::chrono::steady_clock::now();
+            dflash2_->run_host_selector(seed_toks[kSeedLen - 1u], kMaxDraftK, h_dflash2_h_sel_, h_dflash2_topk_ids_, h_dflash2_topk_vals_, dt);
+            const auto ts1 = std::chrono::steady_clock::now();
+            if (record) {
+                float mb = 0.0f, ml = 0.0f, mt = 0.0f;
+                check_cuda_m(cudaEventElapsedTime(&mb, e0, e1), "cal el blk");
+                check_cuda_m(cudaEventElapsedTime(&ml, e1, e2), "cal el lm");
+                check_cuda_m(cudaEventElapsedTime(&mt, e2, e3), "cal el topk");
+                df2_blk_ms  += mb;
+                df2_lm_ms   += ml;
+                df2_topk_ms += mt;
+                df2_sel_ms  += static_cast<float>(std::chrono::duration<double, std::milli>(ts1 - ts0).count());
+            }
+        };
+        for (uint32_t wu = 0u; wu < 3u; ++wu) run_df2_draft(false);
+        const auto td0 = std::chrono::steady_clock::now();
+        for (uint32_t r = 0u; r < 5u; ++r) run_df2_draft(true);
+        const auto td1 = std::chrono::steady_clock::now();
+        draft_ms    = static_cast<float>(std::chrono::duration<double, std::milli>(td1 - td0).count() / 5.0);
+        df2_blk_ms  /= 5.0f;
+        df2_lm_ms   /= 5.0f;
+        df2_topk_ms /= 5.0f;
+        df2_sel_ms  /= 5.0f;
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
+    } else if (mtp_ready_) {
         SamplerParams greedy{};
         greedy.temperature = 0.0f;
         (void)mtp_forward_step(d_mtp_prev_H_, seed_toks[kSeedLen - 1u], kSeedLen - 1u, true, greedy);
@@ -2193,10 +2395,15 @@ VerifyCostProfile Qwen4Model::calibrate_verify_cost() {
     }
 
     VerifyCostProfile prof{};
-    prof.base_ms     = std::max(t_w[1], 0.1f);
-    prof.draft_ms    = draft_ms;
-    prof.draft_delta = draft_ms / prof.base_ms;
-    for (uint32_t w = 1u; w <= 4u; ++w) {
+    prof.base_ms         = std::max(t_w[1], 0.1f);
+    prof.draft_ms        = draft_ms;
+    prof.draft_blk_ms    = df2_blk_ms;
+    prof.draft_lm_ms     = df2_lm_ms;
+    prof.draft_topk_ms   = df2_topk_ms;
+    prof.draft_sel_ms    = df2_sel_ms;
+    prof.flat_draft_cost = dflash2_ready_;
+    prof.draft_delta     = draft_ms / prof.base_ms;
+    for (uint32_t w = 1u; w <= max_w; ++w) {
         prof.c_w[w] = std::max(1.0f, t_w[w] / prof.base_ms);
         if (w >= 2u) {
             prof.c_w[w] = std::max(prof.c_w[w], prof.c_w[w - 1u] + 0.06f);
@@ -2216,7 +2423,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     const std::vector<int32_t>* stop_tokens
 ) {
     SpecStepResult res{};
-    if (!mtp_ready_ || draft_k == 0 || pos_inout == 0 || pos_inout + draft_k + 1 >= cfg_.max_seq_len) {
+    if ((!mtp_ready_ && !dflash2_ready_) || draft_k == 0 || pos_inout == 0 || pos_inout + draft_k + 1 >= cfg_.max_seq_len) {
         const auto st = forward_token(cur_token, pos_inout++, sampler);
         res.emitted_tokens.push_back(st.next_token_id);
         suffix_matcher_.ingest(st.next_token_id);
@@ -2238,6 +2445,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     verify_tokens[0] = cur_token;
 
     uint32_t K           = 0;
+    uint32_t bandit_arm  = 0;
     bool     used_suffix = false;
 
     if (spec_cfg_.use_suffix_draft) {
@@ -2258,35 +2466,157 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         const uint32_t k_cap = use_bandit
             ? reflex_bandit_.select_k_cap(max_k, verify_cost_)
             : max_k;
-        float cum_conf = 1.0f;
-        for (uint32_t k = 0; k < k_cap; ++k) {
-            const float*  prev_h    = (k == 0) ? d_mtp_prev_H_ : d_mtp_streams_4x_;
-            float         step_conf = 1.0f;
-            const bool    want_conf = spec_cfg_.adaptive_k || use_bandit;
-            const int32_t d_tok     = mtp_forward_step(
-                prev_h, verify_tokens[k], start_pos - 1 + k, true, sampler,
-                stochastic ? &draft_dists[k] : nullptr,
-                want_conf ? &step_conf : nullptr
-            );
-            verify_tokens[k + 1] = d_tok;
-            K = k + 1;
-
-            if (K < k_cap) {
-                cum_conf *= step_conf;
-                if (use_bandit) {
-                    const float marginal_floor =
-                        (verify_cost_.c_w[K + 1] - verify_cost_.c_w[K]) + verify_cost_.draft_delta;
-                    const float step_thresh = std::max(
-                        (K == 1u) ? spec_cfg_.k2_conf_thresh : spec_cfg_.k3_conf_thresh,
-                        marginal_floor
+        bandit_arm = k_cap;
+        if (dflash2_ready_ && d_draft_vocab_ids_) {
+            if (k_cap > 0u) {
+                if (draft_ctx_dirty_) {
+                    check_cuda_m(
+                        cudaMemcpyAsync(
+                            d_draft_vocab_ids_ + draft_base_count_,
+                            h_draft_vocab_ids_.data() + draft_base_count_,
+                            kDraftContextSlots * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream_
+                        ),
+                        "df2 sync draft ctx"
                     );
-                    const float cum_thresh = std::max(spec_cfg_.cum_conf_thresh, marginal_floor);
-                    if (step_conf < step_thresh || cum_conf < cum_thresh) break;
-                } else if (spec_cfg_.adaptive_k) {
-                    if (K == 1) {
-                        if (step_conf < spec_cfg_.k2_conf_thresh) break;
-                    } else {
-                        if (step_conf < spec_cfg_.k3_conf_thresh || cum_conf < spec_cfg_.cum_conf_thresh) break;
+                    draft_ctx_dirty_ = false;
+                }
+                static bool s_warned_ctx_mismatch = false;
+                if (!s_warned_ctx_mismatch && dflash2_->ctx_len() != start_pos) {
+                    std::fprintf(stderr, "[DFlash2 WARN] ctx_len mismatch before draft: ctx_len=%u start_pos=%u\n",
+                                 dflash2_->ctx_len(), start_pos);
+                    s_warned_ctx_mismatch = true;
+                }
+                const uint32_t v_act = static_cast<uint32_t>(h_draft_vocab_ids_.size());
+                gpu_embed_lookup(token_embd_->data, token_embd_->dtype, cur_token, cfg_.hidden_dim, d_branch_in_, stream_);
+                dflash2_fill_block_mask_embd(d_branch_in_, d_dflash2_mask_embd_, d_dflash2_blk_embd_, cfg_.hidden_dim, 8u, stream_);
+                dflash2_->forward_block(d_dflash2_blk_embd_, 8u, start_pos, d_dflash2_h_final_, d_dflash2_h_sel_, stream_);
+                gpu_q6k_indexed_matvec_batch(
+                    output_weight_->data, output_weight_->nb[1],
+                    d_draft_vocab_ids_, d_dflash2_h_final_ + cfg_.hidden_dim, d_dflash2_logits_,
+                    cfg_.hidden_dim, v_act, k_cap, stream_
+                );
+                dflash2_topk16_rows(
+                    d_dflash2_logits_, d_draft_vocab_ids_,
+                    d_dflash2_topk_ids_, d_dflash2_topk_vals_,
+                    v_act, k_cap, stream_,
+                    d_dflash2_stage_ids_, d_dflash2_stage_vals_,
+                    d_dflash2_stage_lse_m_, d_dflash2_stage_lse_s_, d_dflash2_row_lse_
+                );
+                check_cuda_m(
+                    cudaMemcpyAsync(h_dflash2_topk_ids_, d_dflash2_topk_ids_,
+                                    static_cast<size_t>(k_cap) * 16u * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_),
+                    "D2H df2 topk ids"
+                );
+                check_cuda_m(
+                    cudaMemcpyAsync(h_dflash2_topk_vals_, d_dflash2_topk_vals_,
+                                    static_cast<size_t>(k_cap) * 16u * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+                    "D2H df2 topk vals"
+                );
+                check_cuda_m(
+                    cudaMemcpyAsync(h_dflash2_row_lse_, d_dflash2_row_lse_,
+                                    static_cast<size_t>(k_cap) * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+                    "D2H df2 row lse"
+                );
+                check_cuda_m(
+                    cudaMemcpyAsync(h_dflash2_h_sel_, d_dflash2_h_sel_,
+                                    static_cast<size_t>(k_cap) * dflash2_->header().selector_rank * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream_),
+                    "D2H df2 h_sel"
+                );
+                check_cuda_m(cudaStreamSynchronize(stream_), "sync df2 draft");
+
+                int32_t  draft_toks[kMaxDraftK]{};
+                float    slot_probs[kMaxDraftK]{};
+                float    q_probs_16[kMaxDraftK * 16]{};
+                uint64_t sel_rng = rng_();
+                if (sel_rng == 0u) sel_rng = 0x9E3779B97F4A7C15ULL;
+                dflash2_->run_host_selector(
+                    cur_token, k_cap, h_dflash2_h_sel_,
+                    h_dflash2_topk_ids_, h_dflash2_topk_vals_,
+                    draft_toks, nullptr, slot_probs,
+                    stochastic ? sampler.temperature : 0.0f,
+                    stochastic ? &sel_rng : nullptr,
+                    stochastic ? q_probs_16 : nullptr,
+                    h_dflash2_row_lse_,
+                    stochastic ? sampler.top_p : 1.0f
+                );
+
+                float cum_conf = 1.0f;
+                for (uint32_t k = 0u; k < k_cap; ++k) {
+                    verify_tokens[k + 1] = draft_toks[k];
+                    if (stochastic) {
+                        draft_dists[k].clear();
+                        draft_dists[k].reserve(16);
+                        for (uint32_t m = 0u; m < 16u; ++m) {
+                            const float qp = q_probs_16[k * 16u + m];
+                            if (qp > 0.0f) {
+                                draft_dists[k].push_back({h_dflash2_topk_ids_[k * 16u + m], qp});
+                            }
+                        }
+                    }
+                    K = k + 1u;
+                    if (K < k_cap) {
+                        const float step_conf = slot_probs[k];
+                        cum_conf *= step_conf;
+                        if (use_bandit || spec_cfg_.adaptive_k) {
+                            // Cost-aware truncation: stricter gate for K=4,5 where DDR5 CPU MoE jumps steeply.
+                            // For stochastic creative chat (T > 0), slightly tighten K=3..5 trailing drafts.
+                            const float marginal_w = (verify_cost_.c_w[K + 1] - verify_cost_.c_w[K]);
+                            float step_thresh = 0.0f;
+                            float cum_thresh  = 0.0f;
+                            if (stochastic && K >= 2u) {
+                                if (K >= 3u) {
+                                    step_thresh = std::max(0.74f, marginal_w + 0.25f);
+                                    cum_thresh  = std::max(0.48f, marginal_w + 0.15f);
+                                } else { // K == 2 (deciding whether to keep 3rd draft)
+                                    step_thresh = std::max(0.56f, marginal_w);
+                                    cum_thresh  = std::max(0.40f, marginal_w);
+                                }
+                            } else {
+                                step_thresh = (K >= 3u)
+                                    ? std::max(0.68f, marginal_w + 0.25f)
+                                    : std::max(0.48f, marginal_w);
+                                cum_thresh = (K >= 3u)
+                                    ? std::max(0.42f, marginal_w + 0.15f)
+                                    : std::max(0.32f, marginal_w);
+                            }
+                            if (step_conf < step_thresh || cum_conf < cum_thresh) break;
+                        }
+                    }
+                }
+            }
+        } else {
+            float cum_conf = 1.0f;
+            for (uint32_t k = 0; k < k_cap; ++k) {
+                const float*  prev_h    = (k == 0) ? d_mtp_prev_H_ : d_mtp_streams_4x_;
+                float         step_conf = 1.0f;
+                const bool    want_conf = spec_cfg_.adaptive_k || use_bandit;
+                const int32_t d_tok     = mtp_forward_step(
+                    prev_h, verify_tokens[k], start_pos - 1 + k, true, sampler,
+                    stochastic ? &draft_dists[k] : nullptr,
+                    want_conf ? &step_conf : nullptr
+                );
+                verify_tokens[k + 1] = d_tok;
+                K = k + 1;
+
+                if (K < k_cap) {
+                    cum_conf *= step_conf;
+                    if (use_bandit) {
+                        const float marginal_floor =
+                            (verify_cost_.c_w[K + 1] - verify_cost_.c_w[K]) + verify_cost_.draft_delta;
+                        const float step_thresh = std::max(
+                            (K == 1u) ? spec_cfg_.k2_conf_thresh : spec_cfg_.k3_conf_thresh,
+                            marginal_floor
+                        );
+                        const float cum_thresh = std::max(spec_cfg_.cum_conf_thresh, marginal_floor);
+                        if (step_conf < step_thresh || cum_conf < cum_thresh) break;
+                    } else if (spec_cfg_.adaptive_k) {
+                        if (K == 1) {
+                            if (step_conf < spec_cfg_.k2_conf_thresh) break;
+                        } else {
+                            if (step_conf < spec_cfg_.k3_conf_thresh || cum_conf < spec_cfg_.cum_conf_thresh) break;
+                        }
                     }
                 }
             }
@@ -2432,24 +2762,28 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         restore_snapshot(accepted);
     }
 
-    // 5. Refresh blk.40 MTP KV cache with true backbone hidden states (async on stream_!)
-    if (used_suffix || K == 0) {
-        mtp_forward_step(d_mtp_prev_H_, verify_tokens[0], start_pos - 1, false, sampler);
-    }
-    for (uint32_t j = 0; j < accepted; ++j) {
-        mtp_forward_step(
-            d_batch_saved_H_ + static_cast<size_t>(j) * hc_dim,
-            verify_tokens[j + 1],
-            start_pos + j,
-            false,
-            sampler
+    // 5. Refresh drafter state with committed verified rows (async on stream_!)
+    if (dflash2_ready_) {
+        dflash2_->ingest_context_taps(d_dflash2_taps_, accepted + 1u, start_pos, stream_);
+    } else {
+        if (used_suffix || K == 0) {
+            mtp_forward_step(d_mtp_prev_H_, verify_tokens[0], start_pos - 1, false, sampler);
+        }
+        for (uint32_t j = 0; j < accepted; ++j) {
+            mtp_forward_step(
+                d_batch_saved_H_ + static_cast<size_t>(j) * hc_dim,
+                verify_tokens[j + 1],
+                start_pos + j,
+                false,
+                sampler
+            );
+        }
+        check_cuda_m(
+            cudaMemcpyAsync(d_mtp_prev_H_, d_batch_saved_H_ + static_cast<size_t>(accepted) * hc_dim,
+                            hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+            "update d_mtp_prev_H"
         );
     }
-    check_cuda_m(
-        cudaMemcpyAsync(d_mtp_prev_H_, d_batch_saved_H_ + static_cast<size_t>(accepted) * hc_dim,
-                        hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
-        "update d_mtp_prev_H"
-    );
 
     suffix_matcher_.ingest_batch(res.emitted_tokens.data(), res.emitted_tokens.size());
     for (int32_t tok : res.emitted_tokens) {
@@ -2467,8 +2801,10 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     res.mtp_refresh_ms  = std::chrono::duration<double, std::milli>(t_end - t_after_accept).count();
     res.total_ms        = std::chrono::duration<double, std::milli>(t_end - t_start).count();
     if (use_bandit) {
+        // For flat 1-pass DFlash2, credit the selected macro arm k_cap (not post-truncated K)
+        const uint32_t obs_arm = verify_cost_.flat_draft_cost ? bandit_arm : K;
         reflex_bandit_.observe(
-            K, accepted, static_cast<uint32_t>(res.emitted_tokens.size()), res.total_ms
+            obs_arm, accepted, static_cast<uint32_t>(res.emitted_tokens.size()), res.total_ms
         );
     }
     return res;

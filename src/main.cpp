@@ -2,6 +2,7 @@
 #include <mmsystem.h>
 
 #include "cpu_pool.hpp"
+#include "dflash2_drafter.hpp"
 #include "gpu_ops.hpp"
 #include "moe_dispatcher.hpp"
 #include "qwen4_model.hpp"
@@ -285,7 +286,7 @@ BenchRun run_generation(
     double   prefill_ms = 0.0;
     int32_t  cur_tok    = 0;
 
-    if (draft_k > 0 && model.mtp_available()) {
+    if (draft_k > 0 && model.drafter_available()) {
         cur_tok = model.prefill_with_mtp(prompt_ids, sampler, pos, &prefill_ms);
     } else {
         model.reset_state();
@@ -297,7 +298,7 @@ BenchRun run_generation(
     }
 
     if (print_stream) {
-        if (draft_k > 0 && model.mtp_available()) {
+        if (draft_k > 0 && model.drafter_available()) {
             const auto& sc = model.spec_config();
             if (sc.adaptive_k && sc.use_suffix_draft) {
                 std::printf("\n[Prefill: %zu tok | %.1f tok/s | Adapt+Suf K<=%u]\nAssistant> ",
@@ -352,7 +353,7 @@ BenchRun run_generation(
     if (!emit(cur_tok)) return out;
 
     while (out.tokens.size() < max_gen) {
-        if (draft_k > 0 && model.mtp_available()) {
+        if (draft_k > 0 && model.drafter_available()) {
             const auto sr = model.speculative_decode_step(cur_tok, pos, draft_k, sampler);
             gen_ms         += sr.total_ms;
             draft_ms_acc   += sr.draft_ms;
@@ -410,7 +411,7 @@ BenchRun run_generation(
     }
 
     if (print_stream && gen_count > 0) {
-        if (draft_k > 0 && model.mtp_available()) {
+        if (draft_k > 0 && model.drafter_available()) {
             const double hot_l023 = out.hot_hit_pct * (40.0 / 24.0);
             std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot_L0_23=%.1f%% | uniq_exp=%.1f/layer | effort=%s%s]\n",
                         gen_count, gen_ms, out.tok_s, out.accept_rate, out.avg_emitted, out.avg_draft_k, hot_l023, out.avg_uniq_exps,
@@ -771,18 +772,28 @@ int main(int argc, char** argv) {
     } time_period_guard;
 #endif
     try {
-        bool     run_bench   = false;
-        uint32_t max_seq_len = 8192u;
+        bool        run_bench    = false;
+        bool        test_dflash2 = false;
+        bool        use_dflash2  = false;
+        uint32_t    max_seq_len  = 8192u;
+        std::string dflash2_path = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
         std::filesystem::path shard1 =
             R"(D:\QWEN 4\UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf)";
 
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--help" || arg == "-h") {
-                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--ctx N] [--help]\n");
+                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--ctx N] [--drafter mtp|dflash2] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
                 return 0;
             } else if (arg == "--bench") {
                 run_bench = true;
+            } else if (arg == "--test-dflash2") {
+                test_dflash2 = true;
+            } else if (arg == "--drafter" && i + 1 < argc) {
+                const std::string_view dv(argv[++i]);
+                use_dflash2 = (dv == "dflash2" || dv == "DFlash2");
+            } else if (arg == "--dflash2-path" && i + 1 < argc) {
+                dflash2_path = argv[++i];
             } else if (arg == "--ctx" && i + 1 < argc) {
                 const long val = std::strtol(argv[++i], nullptr, 10);
                 max_seq_len = static_cast<uint32_t>(std::clamp<long>(val, 512L, 32768L));
@@ -791,8 +802,22 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (test_dflash2) {
+            const std::string df2_bin = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
+            const std::string df2_orc = R"(D:\QWEN 4\dflash2\dflash2_oracle.bin)";
+            cudaStream_t df2_stream = nullptr;
+            cudaStreamCreate(&df2_stream);
+            qwen4::DFlash2Drafter drafter;
+            bool ok = drafter.load(df2_bin, df2_stream) &&
+                      drafter.run_oracle_selftest(df2_orc, df2_stream);
+            drafter.unload();
+            cudaStreamDestroy(df2_stream);
+            return ok ? 0 : 1;
+        }
+
         qwen4::LoaderConfig lcfg{};
-        lcfg.shard_paths = { shard1 };
+        lcfg.shard_paths     = { shard1 };
+        lcfg.skip_blk40_vram = use_dflash2;
 
         std::printf("[Engine] Loading Qwen4-35B-A3B shards...\n");
         qwen4::TierLoader loader;
@@ -830,14 +855,17 @@ int main(int argc, char** argv) {
         mcfg.hot_cache_vram_bytes     = 0;
         mcfg.hot_promote_thresh       = 0;
         mcfg.max_promotions_per_token = 0;
+        mcfg.drafter_mode             = use_dflash2 ? qwen4::DrafterMode::DFlash2 : qwen4::DrafterMode::MTP;
+        mcfg.dflash2_path             = dflash2_path;
         qwen4::Qwen4Model model(loader, pool, mcfg);
-        if (model.mtp_available()) {
-            model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 98304u));
+        if (model.drafter_available()) {
+            model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 32768u));
         }
 
+        const uint32_t hot_budget_mib = use_dflash2 ? 520u : 480u;
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
-            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(480u, 880u);
+            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(hot_budget_mib, 880u);
             if (loaded_hot > 0u) {
                 const float hot_err = model.self_test_static_hot_expert();
                 std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -846,8 +874,9 @@ int main(int argc, char** argv) {
 
         size_t vram_free = 0, vram_total = 0;
         cudaMemGetInfo(&vram_free, &vram_total);
-        std::printf("[Engine] Layer-40 MTP GPU Head: %s | VRAM free: %.2f / %.2f GiB\n",
-                    model.mtp_available() ? "READY (Tier-1 VRAM)" : "unavailable",
+        std::printf("[Engine] Drafter=%s: %s | VRAM free: %.2f / %.2f GiB\n",
+                    use_dflash2 ? "DFlash2" : "MTP",
+                    model.drafter_available() ? "READY (Tier-1 VRAM)" : "unavailable",
                     vram_free / GiB, vram_total / GiB);
 
         if (run_bench) {
@@ -923,7 +952,7 @@ int main(int argc, char** argv) {
         }
 
         // Phase D: Multi-Turn Prefix Survival self-test
-        if (model.mtp_available()) {
+        if (model.drafter_available()) {
             qwen4::SamplerParams g0{};
             g0.temperature = 0.0f;
             const auto full_ids = tokenizer.encode_chat_prompt("Hello world, explain quicksort briefly.");
@@ -945,7 +974,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (model.mtp_available()) {
+        if (model.drafter_available()) {
             model.set_hot_cache_enabled(false);
 
             // Apply proven optimal defaults for fast-boot and chat
@@ -960,7 +989,7 @@ int main(int argc, char** argv) {
             model.set_spec_config(sc);
             model.set_pool_spin_us(600u);
 
-            uint32_t best_k = 3u;
+            uint32_t best_k = use_dflash2 ? 5u : 3u;
             double   best_s = 0.0;
 
             if (run_bench) {
@@ -972,16 +1001,24 @@ int main(int argc, char** argv) {
                 stoch_bench.top_p       = 0.95f;
                 const std::string bench_prompt = "implement binary search in c++";
                 constexpr uint32_t kBenchToks  = 160;
+                const uint32_t bench_k = use_dflash2 ? 5u : 3u;
 
                 std::printf("\n=== Lean Benchmark Suite (%u greedy tokens, --bench) ===\n", kBenchToks);
                 run_generation(model, tokenizer, bench_prompt, greedy, 0, 24, false);
 
                 // Phase D3: Verify-row cost calibration (c_W)
                 const auto vc = model.calibrate_verify_cost();
-                std::printf("  [Verify-Row Cost Calibration (c_W)] base_ms=%.2fms | draft_ms=%.2fms (delta=%.3f)\n",
-                            vc.base_ms, vc.draft_ms, vc.draft_delta);
-                for (uint32_t k = 1u; k <= 3u; ++k) {
-                    const float be = (vc.c_w[k + 1] - 1.0f) + static_cast<float>(k) * vc.draft_delta;
+                if (vc.flat_draft_cost) {
+                    std::printf("  [Verify-Row Cost Calibration (c_W)] base_ms=%.2fms | draft_ms=%.2fms (blk=%.2f lm=%.2f topk=%.2f sel=%.2f | flat delta=%.3f)\n",
+                                vc.base_ms, vc.draft_ms, vc.draft_blk_ms, vc.draft_lm_ms, vc.draft_topk_ms, vc.draft_sel_ms, vc.draft_delta);
+                } else {
+                    std::printf("  [Verify-Row Cost Calibration (c_W)] base_ms=%.2fms | draft_ms=%.2fms (delta=%.3f)\n",
+                                vc.base_ms, vc.draft_ms, vc.draft_delta);
+                }
+                for (uint32_t k = 1u; k <= bench_k; ++k) {
+                    const float be = vc.flat_draft_cost
+                        ? ((vc.c_w[k + 1] - 1.0f) + vc.draft_delta)
+                        : ((vc.c_w[k + 1] - 1.0f) + static_cast<float>(k) * vc.draft_delta);
                     std::printf("      W=%u (K=%u): c_W=%.3f | break-even E[a] > %.3f\n",
                                 k + 1u, k, vc.c_w[k + 1], be);
                 }
@@ -994,17 +1031,18 @@ int main(int argc, char** argv) {
                 std::printf("  [Baseline K=0] %.2f tok/s\n", r0.tok_s);
                 best_s = r0.tok_s;
 
-                const auto r2 = run_generation(model, tokenizer, bench_prompt, greedy, 2, kBenchToks, false);
+                const auto r2 = run_generation(model, tokenizer, bench_prompt, greedy, use_dflash2 ? bench_k : 2, kBenchToks, false);
                 const bool exact2 = (r2.tokens == r0.tokens);
                 const double r2_other = r2.avg_verify_ms - (r2.avg_stage_ms + r2.avg_cpu_moe_ms + r2.avg_lm_sync_ms + r2.avg_mtp_ref_ms);
-                std::printf("  [MTP      K=2] %.2f tok/s (%.2fx) | exact=%s | accept=%.1f%% | %.2f tok/rnd | uniq=%.1f/24 | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                            r2.tok_s, r2.tok_s / std::max(r0.tok_s, 1e-6), exact2 ? "PASS" : "DIFF",
+                std::printf("  [%s] %.2f tok/s (%.2fx) | exact=%s | accept=%.1f%% | %.2f tok/rnd | uniq=%.1f/24 | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            use_dflash2 ? "DFlash2  K=5" : "MTP      K=2",
+                            r2.tok_s, r2.tok_s / std::max(r0.tok_s, 1e-6), exact2 ? (use_dflash2 ? "0-DIFF" : "PASS") : "DIFF",
                             r2.accept_rate, r2.avg_emitted, r2.avg_uniq_exps,
                             r2.avg_draft_ms, r2.avg_verify_ms,
                             r2.avg_stage_ms, r2.avg_cpu_moe_ms, r2.avg_lm_sync_ms, r2.avg_mtp_ref_ms, r2_other);
                 best_s = std::max(best_s, r2.tok_s);
 
-                const auto ra600 = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                const auto ra600 = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
                 const double a600_other = ra600.avg_verify_ms - (ra600.avg_stage_ms + ra600.avg_cpu_moe_ms + ra600.avg_lm_sync_ms + ra600.avg_mtp_ref_ms);
                 const double ra600_hot_l023 = ra600.hot_hit_pct * (40.0 / 24.0);
                 const double ra600_ovh = ra600.avg_cpu_moe_ms - ra600.avg_cpu_p1_ms - ra600.avg_cpu_p2_ms;
@@ -1017,7 +1055,7 @@ int main(int argc, char** argv) {
                             ra600.avg_cpu_l0_23, ra600.avg_cpu_l24_39, ra600.avg_cpu_p1_ms, ra600.avg_cpu_p2_ms, ra600_ovh);
                 best_s = std::max(best_s, ra600.tok_s);
 
-                const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
+                const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
                 const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
                 const double ras_hot_l023 = ras.hot_hit_pct * (40.0 / 24.0);
                 std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
@@ -1029,24 +1067,46 @@ int main(int argc, char** argv) {
                 sc.use_reflex_bandit = true;
                 model.set_spec_config(sc);
 
-                const auto rbg = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                const auto rbg = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
                 const auto bg  = model.reflex_bandit();
-                std::printf("  [ReflexBandit Greedy] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=%llu/%llu/%llu/%llu\n",
+                std::printf("  [ReflexBandit Greedy] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
                             rbg.tok_s, rbg.tok_s / std::max(r0.tok_s, 1e-6),
-                            rbg.accept_rate, rbg.avg_emitted, rbg.avg_draft_k,
-                            static_cast<unsigned long long>(bg.arm_pulls[0]),
-                            static_cast<unsigned long long>(bg.arm_pulls[1]),
-                            static_cast<unsigned long long>(bg.arm_pulls[2]),
-                            static_cast<unsigned long long>(bg.arm_pulls[3]));
+                            rbg.accept_rate, rbg.avg_emitted, rbg.avg_draft_k);
+                if (use_dflash2) {
+                    std::printf("%llu/%llu/%llu/%llu/%llu/%llu\n",
+                                static_cast<unsigned long long>(bg.arm_pulls[0]),
+                                static_cast<unsigned long long>(bg.arm_pulls[1]),
+                                static_cast<unsigned long long>(bg.arm_pulls[2]),
+                                static_cast<unsigned long long>(bg.arm_pulls[3]),
+                                static_cast<unsigned long long>(bg.arm_pulls[4]),
+                                static_cast<unsigned long long>(bg.arm_pulls[5]));
+                } else {
+                    std::printf("%llu/%llu/%llu/%llu\n",
+                                static_cast<unsigned long long>(bg.arm_pulls[0]),
+                                static_cast<unsigned long long>(bg.arm_pulls[1]),
+                                static_cast<unsigned long long>(bg.arm_pulls[2]),
+                                static_cast<unsigned long long>(bg.arm_pulls[3]));
+                }
 
-                const auto rbs = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
+                const auto rbs = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
                 const auto bs  = model.reflex_bandit();
-                std::printf("  [ReflexBandit Stoch ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=%llu/%llu/%llu/%llu\n",
-                            rbs.tok_s, rbs.accept_rate, rbs.avg_emitted, rbs.avg_draft_k,
-                            static_cast<unsigned long long>(bs.arm_pulls[0]),
-                            static_cast<unsigned long long>(bs.arm_pulls[1]),
-                            static_cast<unsigned long long>(bs.arm_pulls[2]),
-                            static_cast<unsigned long long>(bs.arm_pulls[3]));
+                std::printf("  [ReflexBandit Stoch ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
+                            rbs.tok_s, rbs.accept_rate, rbs.avg_emitted, rbs.avg_draft_k);
+                if (use_dflash2) {
+                    std::printf("%llu/%llu/%llu/%llu/%llu/%llu\n",
+                                static_cast<unsigned long long>(bs.arm_pulls[0]),
+                                static_cast<unsigned long long>(bs.arm_pulls[1]),
+                                static_cast<unsigned long long>(bs.arm_pulls[2]),
+                                static_cast<unsigned long long>(bs.arm_pulls[3]),
+                                static_cast<unsigned long long>(bs.arm_pulls[4]),
+                                static_cast<unsigned long long>(bs.arm_pulls[5]));
+                } else {
+                    std::printf("%llu/%llu/%llu/%llu\n",
+                                static_cast<unsigned long long>(bs.arm_pulls[0]),
+                                static_cast<unsigned long long>(bs.arm_pulls[1]),
+                                static_cast<unsigned long long>(bs.arm_pulls[2]),
+                                static_cast<unsigned long long>(bs.arm_pulls[3]));
+                }
 
                 const bool bandit_won =
                     ((rbg.tok_s >= ra600.tok_s * 0.98) && (rbs.tok_s >= ras.tok_s)) ||
@@ -1059,7 +1119,7 @@ int main(int argc, char** argv) {
                 best_s = std::max(best_s, rbg.tok_s);
 
                 model.set_turbo_tail_skip(true);
-                const auto rt = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                const auto rt = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
                 model.set_turbo_tail_skip(false);
                 const double t_other = rt.avg_verify_ms - (rt.avg_stage_ms + rt.avg_cpu_moe_ms + rt.avg_lm_sync_ms + rt.avg_mtp_ref_ms);
                 std::printf("  [Turbo TailSkip-M1] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
@@ -1069,7 +1129,7 @@ int main(int argc, char** argv) {
 
                 if (model.static_hot_expert_count() == 0u) {
                     model.save_hot_freq_file(hot_freq_path);
-                    model.build_static_iq3s_hot_cache(480u, 880u);
+                    model.build_static_iq3s_hot_cache(hot_budget_mib, 880u);
                 }
 
                 const std::string edit_prompt =
@@ -1098,13 +1158,63 @@ int main(int argc, char** argv) {
                     "    }\n"
                     "};\n"
                     "```";
-                const auto rce = run_generation(model, tokenizer, edit_prompt, greedy, 3, 120u, false);
+                const auto rce = run_generation(model, tokenizer, edit_prompt, greedy, bench_k, 120u, false);
                 std::printf("  [CodeEdit Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | draft=%.1fms verify=%.1fms\n",
                             rce.tok_s, rce.accept_rate, rce.avg_emitted, rce.avg_draft_k, rce.suffix_pct,
                             rce.avg_draft_ms, rce.avg_verify_ms);
+
+                // Phase E2.4.3: Complete Greedy + Stoch + Chat A/B (Static Adapt+Suf vs ReflexBandit)
+                {
+                    const auto prev_sc = model.spec_config();
+                    auto cs_sc = prev_sc;
+
+                    cs_sc.use_reflex_bandit = false;
+                    model.set_spec_config(cs_sc);
+                    const auto rcs_ad = run_generation(
+                        model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false
+                    );
+                    std::printf("  [ChatStoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | draft=%.1fms verify=%.1fms\n",
+                                rcs_ad.tok_s, rcs_ad.accept_rate, rcs_ad.avg_emitted, rcs_ad.avg_draft_k, rcs_ad.suffix_pct,
+                                rcs_ad.avg_draft_ms, rcs_ad.avg_verify_ms);
+
+                    cs_sc.use_reflex_bandit = true;
+                    model.set_spec_config(cs_sc);
+                    const auto rcs = run_generation(
+                        model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false
+                    );
+                    const auto csb = model.reflex_bandit();
+                    std::printf("  [ChatStoch Bandit   ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
+                                rcs.tok_s, rcs.accept_rate, rcs.avg_emitted, rcs.avg_draft_k);
+                    if (use_dflash2) {
+                        std::printf("%llu/%llu/%llu/%llu/%llu/%llu\n",
+                                    static_cast<unsigned long long>(csb.arm_pulls[0]),
+                                    static_cast<unsigned long long>(csb.arm_pulls[1]),
+                                    static_cast<unsigned long long>(csb.arm_pulls[2]),
+                                    static_cast<unsigned long long>(csb.arm_pulls[3]),
+                                    static_cast<unsigned long long>(csb.arm_pulls[4]),
+                                    static_cast<unsigned long long>(csb.arm_pulls[5]));
+                    } else {
+                        std::printf("%llu/%llu/%llu/%llu\n",
+                                    static_cast<unsigned long long>(csb.arm_pulls[0]),
+                                    static_cast<unsigned long long>(csb.arm_pulls[1]),
+                                    static_cast<unsigned long long>(csb.arm_pulls[2]),
+                                    static_cast<unsigned long long>(csb.arm_pulls[3]));
+                    }
+
+                    const double bandit_avg = (rbg.tok_s + rbs.tok_s + rcs.tok_s) / 3.0;
+                    const double adapt_avg  = (ra600.tok_s + ras.tok_s + rcs_ad.tok_s) / 3.0;
+                    const bool   final_bandit = (bandit_avg >= adapt_avg);
+                    auto final_sc = prev_sc;
+                    final_sc.use_reflex_bandit = final_bandit;
+                    model.set_spec_config(final_sc);
+                    std::printf("  [Bandit Select] %s (3-way avg: Bandit=%.2f vs Adapt+Suf=%.2f tok/s | Chat: %.2f vs %.2f)\n",
+                                final_bandit ? "ReflexBandit ON" : "Static Adapt+Suf",
+                                bandit_avg, adapt_avg, rcs.tok_s, rcs_ad.tok_s);
+                }
             }
 
-            std::printf("\n[Engine] Interactive chat ready | Adapt+Suf K<=%u | ctx=%u | spin=%uus | hot=%u%s | type /help for commands\n",
+            std::printf("\n[Engine] Interactive chat ready | drafter=%s | Adapt+Suf K<=%u | ctx=%u | spin=%uus | hot=%u%s | type /help for commands\n",
+                        use_dflash2 ? "DFlash2" : "MTP",
                         best_k, model.config().max_seq_len, model.pool_spin_us(),
                         model.static_hot_expert_count(),
                         run_bench ? "" : " (fast-boot; pass --bench for full suite)");
@@ -1170,7 +1280,8 @@ int main(int argc, char** argv) {
                         const auto ps = model.ple_cache_stats();
                         const uint64_t ple_tot = ps.hits + ps.misses;
                         const double ple_pct = ple_tot > 0u ? (100.0 * ps.hits / ple_tot) : 0.0;
-                        std::printf("[Stats] VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | maxtok=%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | bandit=%s | turbo=%s | spin=%uus",
+                        std::printf("[Stats] drafter=%s | VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | maxtok=%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | bandit=%s | turbo=%s | spin=%uus",
+                                    use_dflash2 ? "DFlash2" : "MTP",
                                     vf / GiB, vt / GiB, model.static_hot_expert_count(),
                                     chat_pos, model.config().max_seq_len, chat_max_tok,
                                     ps.direct_io ? "direct" : "mmap", ple_pct,
@@ -1183,19 +1294,30 @@ int main(int argc, char** argv) {
                                     model.pool_spin_us());
                         if (model.spec_config().use_reflex_bandit) {
                             const auto& rb = model.reflex_bandit();
-                            std::printf(" | arms=%llu/%llu/%llu/%llu ema=%.0f%%",
-                                        static_cast<unsigned long long>(rb.arm_pulls[0]),
-                                        static_cast<unsigned long long>(rb.arm_pulls[1]),
-                                        static_cast<unsigned long long>(rb.arm_pulls[2]),
-                                        static_cast<unsigned long long>(rb.arm_pulls[3]),
-                                        rb.accept_ema * 100.0f);
+                            if (use_dflash2) {
+                                std::printf(" | arms=%llu/%llu/%llu/%llu/%llu/%llu ema=%.0f%%",
+                                            static_cast<unsigned long long>(rb.arm_pulls[0]),
+                                            static_cast<unsigned long long>(rb.arm_pulls[1]),
+                                            static_cast<unsigned long long>(rb.arm_pulls[2]),
+                                            static_cast<unsigned long long>(rb.arm_pulls[3]),
+                                            static_cast<unsigned long long>(rb.arm_pulls[4]),
+                                            static_cast<unsigned long long>(rb.arm_pulls[5]),
+                                            rb.accept_ema * 100.0f);
+                            } else {
+                                std::printf(" | arms=%llu/%llu/%llu/%llu ema=%.0f%%",
+                                            static_cast<unsigned long long>(rb.arm_pulls[0]),
+                                            static_cast<unsigned long long>(rb.arm_pulls[1]),
+                                            static_cast<unsigned long long>(rb.arm_pulls[2]),
+                                            static_cast<unsigned long long>(rb.arm_pulls[3]),
+                                            rb.accept_ema * 100.0f);
+                            }
                         }
                         std::printf("\n");
                     } else if (line == "/savehot") {
                         const bool ok = model.save_hot_freq_file(hot_freq_path);
                         std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
                         if (ok) {
-                            model.build_static_iq3s_hot_cache(480u, 880u);
+                            model.build_static_iq3s_hot_cache(hot_budget_mib, 880u);
                         }
                     } else {
                         std::printf("[Unknown command] Type /help for commands.\n");

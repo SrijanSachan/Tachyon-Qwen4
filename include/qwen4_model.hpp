@@ -6,11 +6,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "cpu_pool.hpp"
+#include "dflash2_drafter.hpp"
 #include "moe_dispatcher.hpp"
 #include "ngram_prefetch.hpp"
 #include "suffix_matcher.hpp"
@@ -19,7 +21,7 @@
 
 namespace qwen4 {
 
-constexpr uint32_t kMaxDraftK      = 3;
+constexpr uint32_t kMaxDraftK      = 5;
 constexpr uint32_t kMaxVerifyBatch = kMaxDraftK + 1;
 
 struct SamplerParams {
@@ -49,24 +51,31 @@ struct ArchFlags {
     bool  mtp_swap_eh          = false;
 };
 
+enum class DrafterMode : uint8_t {
+    MTP     = 0,
+    DFlash2 = 1,
+};
+
 struct ModelConfig {
-    uint32_t  num_layers               = 40;
-    uint32_t  hidden_dim               = 2048;
-    uint32_t  hc_count                 = 4;
-    uint32_t  hc_low_rank              = 256;
-    uint32_t  ffn_dim                  = 512;
-    uint32_t  num_experts              = 256;
-    uint32_t  top_k                    = 8;
-    uint32_t  vocab_size               = 248320;
-    uint32_t  full_attn_interval       = 4;
-    uint32_t  rope_dim                 = 64;
-    float     rope_freq_base           = 1.0e7f;
-    float     rms_eps                  = 1.0e-6f;
-    uint32_t  max_seq_len              = 4096;
-    ArchFlags arch{};
-    size_t    hot_cache_vram_bytes     = 0;
-    uint64_t  hot_promote_thresh       = 0;
-    uint32_t  max_promotions_per_token = 0;
+    uint32_t    num_layers               = 40;
+    uint32_t    hidden_dim               = 2048;
+    uint32_t    hc_count                 = 4;
+    uint32_t    hc_low_rank              = 256;
+    uint32_t    ffn_dim                  = 512;
+    uint32_t    num_experts              = 256;
+    uint32_t    top_k                    = 8;
+    uint32_t    vocab_size               = 248320;
+    uint32_t    full_attn_interval       = 4;
+    uint32_t    rope_dim                 = 64;
+    float       rope_freq_base           = 1.0e7f;
+    float       rms_eps                  = 1.0e-6f;
+    uint32_t    max_seq_len              = 4096;
+    ArchFlags   arch{};
+    size_t      hot_cache_vram_bytes     = 0;
+    uint64_t    hot_promote_thresh       = 0;
+    uint32_t    max_promotions_per_token = 0;
+    DrafterMode drafter_mode             = DrafterMode::MTP;
+    std::string dflash2_path             = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
 };
 
 struct ForwardStats {
@@ -78,26 +87,32 @@ struct ForwardStats {
 };
 
 struct VerifyCostProfile {
-    float c_w[5]      = { 0.0f, 1.0f, 1.13f, 1.28f, 1.42f }; // T_verify(W) / T_verify(1) for W=1..4
-    float draft_delta = 0.031f;                              // single MTP draft step / T_verify(1)
-    float base_ms     = 0.0f;                                // measured T_verify(1) in ms
-    float draft_ms    = 0.0f;                                // measured single MTP draft step in ms
-    bool  calibrated  = false;
+    float c_w[7]          = { 0.0f, 1.0f, 1.06f, 1.15f, 1.32f, 1.48f, 1.65f }; // T_verify(W) / T_verify(1) for W=1..6
+    float draft_delta     = 0.031f;                                            // single draft step / T_verify(1)
+    float base_ms         = 0.0f;                                              // measured T_verify(1) in ms
+    float draft_ms        = 0.0f;                                              // measured draft step in ms
+    float draft_blk_ms    = 0.0f;                                              // DFlash2 5-layer block ms
+    float draft_lm_ms     = 0.0f;                                              // DFlash2 batch Q6_K LM head ms
+    float draft_topk_ms   = 0.0f;                                              // DFlash2 2-stage top-16 ms
+    float draft_sel_ms    = 0.0f;                                              // DFlash2 host selector ms
+    bool  flat_draft_cost = false;                                             // true for 1-pass DFlash2 (draft cost independent of K)
+    bool  calibrated      = false;
 };
 
 struct ReflexBandit {
-    static constexpr uint32_t kMaxArms = 4;    // K = 0, 1, 2, 3
+    static constexpr uint32_t kMaxArms = 6;    // K = 0, 1, 2, 3, 4, 5
     static constexpr float    kGamma   = 0.9f;
 
-    float    reward_mass[kMaxArms] = { 0.0f, 0.0f, 0.0f, 0.0f }; // S_K
-    float    pull_count[kMaxArms]  = { 0.0f, 0.0f, 0.0f, 0.0f }; // C_K
-    uint64_t arm_pulls[kMaxArms]   = { 0, 0, 0, 0 };
+    float    reward_mass[kMaxArms] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }; // S_K
+    float    pull_count[kMaxArms]  = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }; // C_K
+    uint64_t arm_pulls[kMaxArms]   = { 0, 0, 0, 0, 0, 0 };
     float    accept_ema            = 0.65f;
     uint32_t quiet_rounds          = 0;
     uint32_t probe_interval        = 4;        // backoff: 4 -> 8 -> 16 -> 32 -> 64
     uint32_t total_rounds          = 0;
 
     void reset() noexcept { *this = ReflexBandit{}; }
+    void soften_for_new_turn() noexcept;
     uint32_t select_k_cap(uint32_t max_k, const VerifyCostProfile& cost) noexcept;
     void observe(uint32_t k_offered, uint32_t accepted, uint32_t emitted, double round_wall_ms) noexcept;
 };
@@ -163,6 +178,8 @@ public:
     float        last_token_nll(int32_t target_id);
 
     [[nodiscard]] bool mtp_available() const noexcept { return mtp_ready_; }
+    [[nodiscard]] bool dflash2_active() const noexcept { return dflash2_ready_; }
+    [[nodiscard]] bool drafter_available() const noexcept { return mtp_ready_ || dflash2_ready_; }
 
     int32_t prefill_with_mtp(
         const std::vector<int32_t>& prompt_ids,
@@ -516,6 +533,27 @@ private:
     float*   d_static_hot_tmp_      = nullptr;
     float*   d_static_hot_out_      = nullptr;
     uint32_t* d_cur_pos_            = nullptr;
+
+    std::unique_ptr<DFlash2Drafter> dflash2_;
+    bool     dflash2_ready_            = false;
+    float*   d_dflash2_mask_embd_      = nullptr;
+    float*   d_dflash2_taps_           = nullptr;
+    float*   d_dflash2_blk_embd_       = nullptr;
+    float*   d_dflash2_h_final_        = nullptr;
+    float*   d_dflash2_h_sel_          = nullptr;
+    float*   d_dflash2_logits_         = nullptr;
+    uint32_t dflash2_logits_vocab_cap_ = 0u;
+    int32_t* d_dflash2_topk_ids_       = nullptr;
+    float*   d_dflash2_topk_vals_      = nullptr;
+    int32_t* d_dflash2_stage_ids_      = nullptr;
+    float*   d_dflash2_stage_vals_     = nullptr;
+    float*   d_dflash2_stage_lse_m_    = nullptr;
+    float*   d_dflash2_stage_lse_s_    = nullptr;
+    float*   d_dflash2_row_lse_        = nullptr;
+    int32_t* h_dflash2_topk_ids_       = nullptr;
+    float*   h_dflash2_topk_vals_      = nullptr;
+    float*   h_dflash2_row_lse_        = nullptr;
+    float*   h_dflash2_h_sel_          = nullptr;
 };
 
 } // namespace qwen4

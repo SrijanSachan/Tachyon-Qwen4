@@ -498,6 +498,8 @@ __global__ void deltanet_recurrence_batch_kernel(
     float*       __restrict__ snap0_ssm,
     float*       __restrict__ snap1_ssm,
     float*       __restrict__ snap2_ssm,
+    float*       __restrict__ snap3_ssm,
+    float*       __restrict__ snap4_ssm,
     uint32_t                  batch_n,
     float                     eps,
     bool                      tiled_qk,
@@ -601,7 +603,7 @@ __global__ void deltanet_recurrence_batch_kernel(
 
         // Write rollback snapshot straight from registers (replaces cudaMemcpyAsync D2D!)
         if (t + 1u < batch_n) {
-            float* snap_t = (t == 0u) ? snap0_ssm : ((t == 1u) ? snap1_ssm : snap2_ssm);
+            float* snap_t = (t == 0u) ? snap0_ssm : ((t == 1u) ? snap1_ssm : ((t == 2u) ? snap2_ssm : ((t == 3u) ? snap3_ssm : snap4_ssm)));
             if (snap_t) {
                 float* snap_h = snap_t + static_cast<size_t>(h) * (128u * 128u);
                 #pragma unroll
@@ -932,12 +934,12 @@ void gpu_deltanet_recurrence_batch(
     float* d_ssm_state, float* d_out_batch,
     float* d_snap0_ssm, float* d_snap1_ssm, float* d_snap2_ssm,
     uint32_t batch_n, float eps, bool tiled_qk, bool use_sigmoid_gate, bool swap_ba,
-    cudaStream_t stream
+    cudaStream_t stream, float* d_snap3_ssm, float* d_snap4_ssm
 ) {
     deltanet_recurrence_batch_kernel<<<32, 256, 0, stream>>>(
         d_qkv_conv_batch, d_qkv_gate_batch, d_beta_alpha_batch,
         d_ssm_a_32, d_ssm_dt_bias_32, d_ssm_norm_128,
-        d_ssm_state, d_out_batch, d_snap0_ssm, d_snap1_ssm, d_snap2_ssm,
+        d_ssm_state, d_out_batch, d_snap0_ssm, d_snap1_ssm, d_snap2_ssm, d_snap3_ssm, d_snap4_ssm,
         batch_n, eps, tiled_qk, use_sigmoid_gate, swap_ba
     );
 }
