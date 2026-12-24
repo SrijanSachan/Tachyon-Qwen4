@@ -574,6 +574,52 @@ void gpu_q6k_indexed_matvec_batch_vec(
     cudaStream_t   stream
 );
 
+// Strike E4.2: Basalt-Ada k8v4 quantized QSA KV cache (block-32 symmetric INT8 K + INT4 V)
+void gpu_qsa_decode_step_k8v4(
+    const float* d_q_and_gate_8192,
+    const float* d_k_512,
+    const float* d_v_512,
+    const float* d_q_norm_256,
+    const float* d_k_norm_256,
+    int8_t*      d_k8_q,
+    half*        d_k8_s,
+    uint8_t*     d_v4_q,
+    half*        d_v4_s,
+    float*       d_q_tmp_4096,
+    float*       d_out_4096,
+    uint32_t     pos,
+    uint32_t     max_seq,
+    uint32_t     rope_dim,
+    float        rope_freq_base,
+    float        eps,
+    bool         rope_interleaved,
+    bool         kv_mod,
+    cudaStream_t stream
+);
+
+void gpu_qsa_decode_batch_dpos_k8v4(
+    const float*    d_q_and_gate_batch,
+    const float*    d_k_batch,
+    const float*    d_v_batch,
+    const float*    d_q_norm_256,
+    const float*    d_k_norm_256,
+    int8_t*         d_k8_q,
+    half*           d_k8_s,
+    uint8_t*        d_v4_q,
+    half*           d_v4_s,
+    float*          d_q_tmp_4096,
+    float*          d_out_batch,
+    const uint32_t* d_start_pos,
+    uint32_t        batch_n,
+    uint32_t        max_seq,
+    uint32_t        rope_dim,
+    float           rope_freq_base,
+    float           eps,
+    bool            rope_interleaved,
+    bool            kv_mod,
+    cudaStream_t    stream
+);
+
 // Strike #2: Reference Q8_0 / Q6_K launchers for startup self-tests
 void gpu_selftest_q8_0_ref_batch(
     const void* d_weight, const float* d_x, float* d_y,

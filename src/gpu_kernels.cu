@@ -3125,6 +3125,408 @@ void gpu_q6k_indexed_matvec_batch_vec(
     }
 }
 
+// Strike E4.2: Basalt-Ada k8v4 quantized QSA KV cache kernels (block-32 symmetric INT8 K + INT4 V).
+// 1 warp (32 threads) = 1 quantization block of 32 elements; 8 warps/block = head_dim 256.
+__device__ __forceinline__ float warp_reduce_max_abs(float v) {
+    v = fabsf(v);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
+    }
+    return v;
+}
+
+__global__ void qsa_prep_qk_cache_k8v4_kernel(
+    const float* __restrict__ q_and_gate_8192,
+    const float* __restrict__ k_512,
+    const float* __restrict__ v_512,
+    const float* __restrict__ q_norm_256,
+    const float* __restrict__ k_norm_256,
+    int8_t*      __restrict__ k8_q,
+    half*        __restrict__ k8_s,
+    uint8_t*     __restrict__ v4_q,
+    half*        __restrict__ v4_s,
+    float*       __restrict__ q_out_4096,
+    uint32_t pos,
+    uint32_t rope_dim,
+    float rope_freq_base,
+    float eps,
+    bool rope_interleaved
+) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t i = threadIdx.x;
+    if (i >= 256u) return;
+
+    __shared__ float s_vec[256];
+    __shared__ float s_red[8];
+
+    const bool     is_q = (b < 16u);
+    const uint32_t h    = is_q ? b : (b - 16u);
+
+    const float raw = is_q ? q_and_gate_8192[h * 512u + i] : k_512[h * 256u + i];
+    float sq = warp_reduce_sum(raw * raw);
+    if ((i & 31u) == 0u) s_red[i >> 5] = sq;
+    __syncthreads();
+    if (i == 0u) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_red[w];
+        s_red[0] = rsqrtf(tot / 256.0f + eps);
+    }
+    __syncthreads();
+
+    s_vec[i] = raw * s_red[0] * (is_q ? q_norm_256[i] : k_norm_256[i]);
+    __syncthreads();
+
+    float val = s_vec[i];
+    if (i < rope_dim) {
+        if (rope_interleaved) {
+            const uint32_t pair = i >> 1;
+            const float    freq = 1.0f / powf(rope_freq_base, static_cast<float>(2u * pair) / static_cast<float>(rope_dim));
+            const float    ang  = static_cast<float>(pos) * freq;
+            const float    c    = cosf(ang);
+            const float    s    = sinf(ang);
+            const float    x0   = s_vec[pair * 2u];
+            const float    x1   = s_vec[pair * 2u + 1u];
+            val = ((i & 1u) == 0u) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        } else {
+            const uint32_t half_r = rope_dim >> 1;
+            const uint32_t pair   = (i < half_r) ? i : (i - half_r);
+            const float    freq   = 1.0f / powf(rope_freq_base, static_cast<float>(2u * pair) / static_cast<float>(rope_dim));
+            const float    ang    = static_cast<float>(pos) * freq;
+            const float    c      = cosf(ang);
+            const float    s      = sinf(ang);
+            val = (i < half_r) ? (s_vec[i] * c - s_vec[i + half_r] * s)
+                               : (s_vec[i] * c + s_vec[i - half_r] * s);
+        }
+    }
+
+    if (is_q) {
+        q_out_4096[h * 256u + i] = val;
+    } else {
+        const uint32_t blk    = i >> 5;   // 0..7
+        const uint32_t lane   = i & 31u;  // 0..31
+        const size_t   slot_h = static_cast<size_t>(pos) * 2u + h;
+
+        // K8 symmetric INT8
+        const float k_amax = warp_reduce_max_abs(val);
+        const float k_s    = k_amax / 127.0f;
+        const float k_inv  = (k_amax > 0.0f) ? (127.0f / k_amax) : 0.0f;
+        int k_q = __float2int_rn(val * k_inv);
+        if (k_q > 127) k_q = 127;
+        if (k_q < -127) k_q = -127;
+        k8_q[slot_h * 256u + i] = static_cast<int8_t>(k_q);
+        if (lane == 0u) k8_s[slot_h * 8u + blk] = __float2half(k_s);
+
+        // V4 symmetric INT4 ([-8..7] stored as +8 unsigned nibble)
+        const float vv     = v_512[h * 256u + i];
+        const float v_amax = warp_reduce_max_abs(vv);
+        const float v_s    = v_amax / 7.0f;
+        const float v_inv  = (v_amax > 0.0f) ? (7.0f / v_amax) : 0.0f;
+        int v_q = __float2int_rn(vv * v_inv);
+        if (v_q > 7) v_q = 7;
+        if (v_q < -8) v_q = -8;
+        const int v_peer = __shfl_xor_sync(0xFFFFFFFFu, v_q, 1);
+        if ((lane & 1u) == 0u) {
+            const uint8_t lo = static_cast<uint8_t>((v_q + 8) & 0x0F);
+            const uint8_t hi = static_cast<uint8_t>((v_peer + 8) & 0x0F);
+            v4_q[slot_h * 128u + blk * 16u + (lane >> 1)] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+        if (lane == 0u) v4_s[slot_h * 8u + blk] = __float2half(v_s);
+    }
+}
+
+__global__ void qsa_attend_gated_k8v4_kernel(
+    const float*   __restrict__ q_4096,
+    const float*   __restrict__ q_and_gate_8192,
+    const int8_t*  __restrict__ k8_q,
+    const half*    __restrict__ k8_s,
+    const uint8_t* __restrict__ v4_q,
+    const half*    __restrict__ v4_s,
+    float*         __restrict__ out_4096,
+    uint32_t seq_len,
+    bool kv_mod
+) {
+    const uint32_t h      = blockIdx.x;
+    const uint32_t i      = threadIdx.x;
+    const uint32_t blk    = i >> 5;
+    const uint32_t in_blk = i & 31u;
+    const uint32_t kv     = kv_mod ? (h & 1u) : (h >> 3);
+
+    const float q_i   = q_4096[h * 256u + i];
+    const float scale = 1.0f / sqrtf(256.0f);
+
+    __shared__ float s_red[8];
+    __shared__ float s_score;
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    float o_acc = 0.0f;
+
+    for (uint32_t t = 0u; t < seq_len; ++t) {
+        const size_t  slot_h = static_cast<size_t>(t) * 2u + kv;
+        const float   ks     = __half2float(__ldg(k8_s + slot_h * 8u + blk));
+        const float   k_i    = static_cast<float>(__ldg(k8_q + slot_h * 256u + i)) * ks;
+
+        const float   vs     = __half2float(__ldg(v4_s + slot_h * 8u + blk));
+        const uint8_t vb     = __ldg(v4_q + slot_h * 128u + blk * 16u + (in_blk >> 1));
+        const int     vq     = (in_blk & 1u) ? (static_cast<int>(vb >> 4) - 8)
+                                             : (static_cast<int>(vb & 0x0Fu) - 8);
+        const float   v_i    = static_cast<float>(vq) * vs;
+
+        float dot = warp_reduce_sum(q_i * k_i);
+        if ((i & 31u) == 0u) s_red[i >> 5] = dot;
+        __syncthreads();
+        if (i == 0u) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += s_red[w];
+            s_score = tot * scale;
+        }
+        __syncthreads();
+
+        const float score = s_score;
+        const float m_new = (t == 0u) ? score : fmaxf(m_max, score);
+        const float alpha = (t == 0u) ? 0.0f  : expf(m_max - m_new);
+        const float p     = expf(score - m_new);
+        o_acc             = o_acc * alpha + p * v_i;
+        l_sum             = l_sum * alpha + p;
+        m_max             = m_new;
+    }
+
+    const float g     = q_and_gate_8192[h * 512u + 256u + i];
+    const float sig_g = 1.0f / (1.0f + expf(-g));
+    out_4096[h * 256u + i] = (o_acc / (l_sum + 1e-9f)) * sig_g;
+}
+
+__global__ void qsa_prep_qk_cache_dpos_k8v4_kernel(
+    const float*    __restrict__ q_and_gate_batch,
+    const float*    __restrict__ k_batch,
+    const float*    __restrict__ v_batch,
+    const float*    __restrict__ q_norm_256,
+    const float*    __restrict__ k_norm_256,
+    int8_t*         __restrict__ k8_q,
+    half*           __restrict__ k8_s,
+    uint8_t*        __restrict__ v4_q,
+    half*           __restrict__ v4_s,
+    float*          __restrict__ q_out_batch,
+    const uint32_t* __restrict__ d_start_pos,
+    uint32_t max_seq,
+    uint32_t rope_dim,
+    float rope_freq_base,
+    float eps,
+    bool rope_interleaved
+) {
+    const uint32_t t   = blockIdx.y;
+    const uint32_t pos = d_start_pos[0] + t;
+    if (pos >= max_seq) return;
+
+    const uint32_t b = blockIdx.x;
+    const uint32_t i = threadIdx.x;
+    if (i >= 256u) return;
+
+    __shared__ float s_vec[256];
+    __shared__ float s_red[8];
+
+    const bool     is_q = (b < 16u);
+    const uint32_t h    = is_q ? b : (b - 16u);
+
+    const float* qg_t = q_and_gate_batch + static_cast<size_t>(t) * 8192u;
+    const float* k_t  = k_batch          + static_cast<size_t>(t) * 512u;
+    const float* v_t  = v_batch          + static_cast<size_t>(t) * 512u;
+    float*       qo_t = q_out_batch      + static_cast<size_t>(t) * 4096u;
+
+    const float raw = is_q ? qg_t[h * 512u + i] : k_t[h * 256u + i];
+    float sq = warp_reduce_sum(raw * raw);
+    if ((i & 31u) == 0u) s_red[i >> 5] = sq;
+    __syncthreads();
+    if (i == 0u) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_red[w];
+        s_red[0] = rsqrtf(tot / 256.0f + eps);
+    }
+    __syncthreads();
+
+    s_vec[i] = raw * s_red[0] * (is_q ? q_norm_256[i] : k_norm_256[i]);
+    __syncthreads();
+
+    float val = s_vec[i];
+    if (i < rope_dim) {
+        if (rope_interleaved) {
+            const uint32_t pair = i >> 1;
+            const float    freq = 1.0f / powf(rope_freq_base, static_cast<float>(2u * pair) / static_cast<float>(rope_dim));
+            const float    ang  = static_cast<float>(pos) * freq;
+            const float    c    = cosf(ang);
+            const float    s    = sinf(ang);
+            const float    x0   = s_vec[pair * 2u];
+            const float    x1   = s_vec[pair * 2u + 1u];
+            val = ((i & 1u) == 0u) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        } else {
+            const uint32_t half_r = rope_dim >> 1;
+            const uint32_t pair   = (i < half_r) ? i : (i - half_r);
+            const float    freq   = 1.0f / powf(rope_freq_base, static_cast<float>(2u * pair) / static_cast<float>(rope_dim));
+            const float    ang    = static_cast<float>(pos) * freq;
+            const float    c      = cosf(ang);
+            const float    s      = sinf(ang);
+            val = (i < half_r) ? (s_vec[i] * c - s_vec[i + half_r] * s)
+                               : (s_vec[i] * c + s_vec[i - half_r] * s);
+        }
+    }
+
+    if (is_q) {
+        qo_t[h * 256u + i] = val;
+    } else {
+        const uint32_t blk    = i >> 5;
+        const uint32_t lane   = i & 31u;
+        const size_t   slot_h = static_cast<size_t>(pos) * 2u + h;
+
+        const float k_amax = warp_reduce_max_abs(val);
+        const float k_s    = k_amax / 127.0f;
+        const float k_inv  = (k_amax > 0.0f) ? (127.0f / k_amax) : 0.0f;
+        int k_q = __float2int_rn(val * k_inv);
+        if (k_q > 127) k_q = 127;
+        if (k_q < -127) k_q = -127;
+        k8_q[slot_h * 256u + i] = static_cast<int8_t>(k_q);
+        if (lane == 0u) k8_s[slot_h * 8u + blk] = __float2half(k_s);
+
+        const float vv     = v_t[h * 256u + i];
+        const float v_amax = warp_reduce_max_abs(vv);
+        const float v_s    = v_amax / 7.0f;
+        const float v_inv  = (v_amax > 0.0f) ? (7.0f / v_amax) : 0.0f;
+        int v_q = __float2int_rn(vv * v_inv);
+        if (v_q > 7) v_q = 7;
+        if (v_q < -8) v_q = -8;
+        const int v_peer = __shfl_xor_sync(0xFFFFFFFFu, v_q, 1);
+        if ((lane & 1u) == 0u) {
+            const uint8_t lo = static_cast<uint8_t>((v_q + 8) & 0x0F);
+            const uint8_t hi = static_cast<uint8_t>((v_peer + 8) & 0x0F);
+            v4_q[slot_h * 128u + blk * 16u + (lane >> 1)] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+        if (lane == 0u) v4_s[slot_h * 8u + blk] = __float2half(v_s);
+    }
+}
+
+__global__ void qsa_attend_gated_dpos_k8v4_kernel(
+    const float*    __restrict__ q_batch,
+    const float*    __restrict__ q_and_gate_batch,
+    const int8_t*   __restrict__ k8_q,
+    const half*     __restrict__ k8_s,
+    const uint8_t*  __restrict__ v4_q,
+    const half*     __restrict__ v4_s,
+    float*          __restrict__ out_batch,
+    const uint32_t* __restrict__ d_start_pos,
+    uint32_t max_seq,
+    bool kv_mod
+) {
+    const uint32_t t       = blockIdx.y;
+    const uint32_t pos     = d_start_pos[0] + t;
+    const uint32_t seq_len = (pos + 1u <= max_seq) ? (pos + 1u) : max_seq;
+    const uint32_t h       = blockIdx.x;
+    const uint32_t i       = threadIdx.x;
+    const uint32_t blk     = i >> 5;
+    const uint32_t in_blk  = i & 31u;
+    const uint32_t kv      = kv_mod ? (h & 1u) : (h >> 3);
+
+    const float* q_t  = q_batch          + static_cast<size_t>(t) * 4096u;
+    const float* qg_t = q_and_gate_batch + static_cast<size_t>(t) * 8192u;
+    float*       o_t  = out_batch        + static_cast<size_t>(t) * 4096u;
+
+    const float q_i   = q_t[h * 256u + i];
+    const float scale = 1.0f / sqrtf(256.0f);
+
+    __shared__ float s_red[8];
+    __shared__ float s_score;
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    float o_acc = 0.0f;
+
+    for (uint32_t s = 0u; s < seq_len; ++s) {
+        const size_t  slot_h = static_cast<size_t>(s) * 2u + kv;
+        const float   ks     = __half2float(__ldg(k8_s + slot_h * 8u + blk));
+        const float   k_i    = static_cast<float>(__ldg(k8_q + slot_h * 256u + i)) * ks;
+
+        const float   vs     = __half2float(__ldg(v4_s + slot_h * 8u + blk));
+        const uint8_t vb     = __ldg(v4_q + slot_h * 128u + blk * 16u + (in_blk >> 1));
+        const int     vq     = (in_blk & 1u) ? (static_cast<int>(vb >> 4) - 8)
+                                             : (static_cast<int>(vb & 0x0Fu) - 8);
+        const float   v_i    = static_cast<float>(vq) * vs;
+
+        float dot = warp_reduce_sum(q_i * k_i);
+        if ((i & 31u) == 0u) s_red[i >> 5] = dot;
+        __syncthreads();
+        if (i == 0u) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += s_red[w];
+            s_score = tot * scale;
+        }
+        __syncthreads();
+
+        const float score = s_score;
+        const float m_new = (s == 0u) ? score : fmaxf(m_max, score);
+        const float alpha = (s == 0u) ? 0.0f  : expf(m_max - m_new);
+        const float p     = expf(score - m_new);
+        o_acc             = o_acc * alpha + p * v_i;
+        l_sum             = l_sum * alpha + p;
+        m_max             = m_new;
+    }
+
+    const float g     = qg_t[h * 512u + 256u + i];
+    const float sig_g = 1.0f / (1.0f + expf(-g));
+    o_t[h * 256u + i] = (o_acc / (l_sum + 1e-9f)) * sig_g;
+}
+
+void gpu_qsa_decode_step_k8v4(
+    const float* d_q_and_gate_8192, const float* d_k_512, const float* d_v_512,
+    const float* d_q_norm_256, const float* d_k_norm_256,
+    int8_t* d_k8_q, half* d_k8_s, uint8_t* d_v4_q, half* d_v4_s,
+    float* d_q_tmp_4096, float* d_out_4096, uint32_t pos, uint32_t max_seq,
+    uint32_t rope_dim, float rope_freq_base, float eps, bool rope_interleaved, bool kv_mod, cudaStream_t stream
+) {
+    if (pos >= max_seq) throw std::runtime_error("QSA k8v4 KV cache position exceeded max_seq.");
+    qsa_prep_qk_cache_k8v4_kernel<<<18u, 256u, 0, stream>>>(
+        d_q_and_gate_8192, d_k_512, d_v_512, d_q_norm_256, d_k_norm_256,
+        d_k8_q, d_k8_s, d_v4_q, d_v4_s, d_q_tmp_4096, pos, rope_dim, rope_freq_base, eps, rope_interleaved
+    );
+    qsa_attend_gated_k8v4_kernel<<<16u, 256u, 0, stream>>>(
+        d_q_tmp_4096, d_q_and_gate_8192, d_k8_q, d_k8_s, d_v4_q, d_v4_s, d_out_4096, pos + 1u, kv_mod
+    );
+}
+
+void gpu_qsa_decode_batch_dpos_k8v4(
+    const float*    d_q_and_gate_batch,
+    const float*    d_k_batch,
+    const float*    d_v_batch,
+    const float*    d_q_norm_256,
+    const float*    d_k_norm_256,
+    int8_t*         d_k8_q,
+    half*           d_k8_s,
+    uint8_t*        d_v4_q,
+    half*           d_v4_s,
+    float*          d_q_tmp_4096,
+    float*          d_out_batch,
+    const uint32_t* d_start_pos,
+    uint32_t        batch_n,
+    uint32_t        max_seq,
+    uint32_t        rope_dim,
+    float           rope_freq_base,
+    float           eps,
+    bool            rope_interleaved,
+    bool            kv_mod,
+    cudaStream_t    stream
+) {
+    if (batch_n == 0u) return;
+    dim3 g_prep(18u, batch_n);
+    qsa_prep_qk_cache_dpos_k8v4_kernel<<<g_prep, 256u, 0, stream>>>(
+        d_q_and_gate_batch, d_k_batch, d_v_batch, d_q_norm_256, d_k_norm_256,
+        d_k8_q, d_k8_s, d_v4_q, d_v4_s, d_q_tmp_4096, d_start_pos, max_seq,
+        rope_dim, rope_freq_base, eps, rope_interleaved
+    );
+    dim3 g_att(16u, batch_n);
+    qsa_attend_gated_dpos_k8v4_kernel<<<g_att, 256u, 0, stream>>>(
+        d_q_tmp_4096, d_q_and_gate_batch, d_k8_q, d_k8_s, d_v4_q, d_v4_s,
+        d_out_batch, d_start_pos, max_seq, kv_mod
+    );
+}
+
 void gpu_selftest_q8_0_ref_batch(
     const void* d_weight, const float* d_x, float* d_y,
     uint32_t in_dim, uint32_t out_dim, uint32_t batch_n, float scale, cudaStream_t stream

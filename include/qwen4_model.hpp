@@ -56,6 +56,11 @@ enum class DrafterMode : uint8_t {
     DFlash2 = 1,
 };
 
+enum class KvCacheMode : uint8_t {
+    FP16 = 0,
+    K8V4 = 1,
+};
+
 struct ModelConfig {
     uint32_t    num_layers               = 40;
     uint32_t    hidden_dim               = 2048;
@@ -75,6 +80,7 @@ struct ModelConfig {
     uint64_t    hot_promote_thresh       = 0;
     uint32_t    max_promotions_per_token = 0;
     DrafterMode drafter_mode             = DrafterMode::MTP;
+    KvCacheMode kv_mode                  = KvCacheMode::K8V4;
     std::string dflash2_path             = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
 };
 
@@ -255,6 +261,7 @@ public:
     float    self_test_deltanet_replay_rollback();
     float    self_test_gpu_topk_sparse_verify();
     float    self_test_fused_hc_kernel();
+    float    self_test_k8v4_qsa();
 
 private:
     struct LayerWeights {
@@ -393,7 +400,9 @@ private:
         uint32_t*      out_hot_l24_39    = nullptr,
         double*        out_ple_ms        = nullptr,
         double*        out_gpu_l0_23_ms  = nullptr,
-        double*        out_gpu_l24_39_ms = nullptr
+        double*        out_gpu_l24_39_ms = nullptr,
+        double*        out_flt_ms        = nullptr,
+        double*        out_gl_ms         = nullptr
     );
 
     void restore_snapshot(uint32_t snap_idx);
@@ -440,8 +449,12 @@ private:
 
     std::vector<float*> d_conv_states_;
     std::vector<float*> d_ssm_states_;
-    std::vector<half*>  d_k_caches_;
-    std::vector<half*>  d_v_caches_;
+    std::vector<half*>    d_k_caches_;
+    std::vector<half*>    d_v_caches_;
+    std::vector<int8_t*>  d_k8_q_;
+    std::vector<half*>    d_k8_s_;
+    std::vector<uint8_t*> d_v4_q_;
+    std::vector<half*>    d_v4_s_;
 
     float*   d_ple_embd_      = nullptr;
     float*   d_ple_k_8192_    = nullptr;

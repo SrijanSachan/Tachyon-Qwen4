@@ -998,6 +998,7 @@ int main(int argc, char** argv) {
         bool        test_dflash2     = false;
         bool        use_dflash2      = false;
         bool        drafter_explicit = false;
+        qwen4::KvCacheMode kv_mode   = qwen4::KvCacheMode::K8V4;
         uint32_t    max_seq_len      = 8192u;
         std::string dflash2_path     = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
         std::filesystem::path shard1 =
@@ -1006,7 +1007,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--help" || arg == "-h") {
-                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--ctx N] [--drafter mtp|dflash2] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
+                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
                 return 0;
             } else if (arg == "--bench") {
                 run_bench = true;
@@ -1016,6 +1017,9 @@ int main(int argc, char** argv) {
                 const std::string_view dv(argv[++i]);
                 use_dflash2      = (dv == "dflash2" || dv == "DFlash2");
                 drafter_explicit = true;
+            } else if (arg == "--kv" && i + 1 < argc) {
+                const std::string_view kv(argv[++i]);
+                kv_mode = (kv == "fp16" || kv == "FP16") ? qwen4::KvCacheMode::FP16 : qwen4::KvCacheMode::K8V4;
             } else if (arg == "--dflash2-path" && i + 1 < argc) {
                 dflash2_path = argv[++i];
             } else if (arg == "--ctx" && i + 1 < argc) {
@@ -1086,13 +1090,14 @@ int main(int argc, char** argv) {
         mcfg.hot_promote_thresh       = 0;
         mcfg.max_promotions_per_token = 0;
         mcfg.drafter_mode             = use_dflash2 ? qwen4::DrafterMode::DFlash2 : qwen4::DrafterMode::MTP;
+        mcfg.kv_mode                  = kv_mode;
         mcfg.dflash2_path             = dflash2_path;
         qwen4::Qwen4Model model(loader, pool, mcfg);
         if (model.drafter_available()) {
             model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 32768u));
         }
 
-        const uint32_t hot_budget_mib = use_dflash2 ? 900u : 480u;
+        const uint32_t hot_budget_mib = use_dflash2 ? 1050u : 480u;
         const uint32_t hot_min_free   = use_dflash2 ? 1140u : 940u;
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
@@ -1129,6 +1134,11 @@ int main(int argc, char** argv) {
             const float hc_err = model.self_test_fused_hc_kernel();
             std::printf("[SelfTest] Fused HC Kernel              : %s (max_err=%.2e)\n",
                         (hc_err >= 0.0f && hc_err < 1e-5f) ? "PASS" : "FAIL", hc_err);
+        }
+        {
+            const float kv_err = model.self_test_k8v4_qsa();
+            std::printf("[SelfTest] k8v4 QSA Attention           : %s (max_err=%.2e)\n",
+                        (kv_err >= 0.0f && kv_err < 3e-2f) ? "PASS" : "FAIL", kv_err);
         }
         std::printf("[SelfTest] SuffixMatcher Longest-Match  : %s\n",
                     qwen4::SuffixMatcher::self_test() ? "PASS" : "FAIL");

@@ -154,6 +154,12 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
     d_ssm_states_.assign(cfg_.num_layers, nullptr);
     d_k_caches_.assign(cfg_.num_layers, nullptr);
     d_v_caches_.assign(cfg_.num_layers, nullptr);
+    d_k8_q_.assign(cfg_.num_layers, nullptr);
+    d_k8_s_.assign(cfg_.num_layers, nullptr);
+    d_v4_q_.assign(cfg_.num_layers, nullptr);
+    d_v4_s_.assign(cfg_.num_layers, nullptr);
+    size_t qsa_layer_count = 0u;
+    size_t qsa_kv_bytes    = 0u;
 
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         LayerWeights& lw = layers_[l];
@@ -175,8 +181,24 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
             lw.attn_k_norm = require_tensor(loader, p + "attn_k_norm.weight");
             lw.attn_output = require_tensor(loader, p + "attn_output.weight");
 
-            alloc_dev(d_k_caches_[l], static_cast<size_t>(cfg_.max_seq_len) * 2 * 256, "d_k_cache");
-            alloc_dev(d_v_caches_[l], static_cast<size_t>(cfg_.max_seq_len) * 2 * 256, "d_v_cache");
+            ++qsa_layer_count;
+            if (cfg_.kv_mode == KvCacheMode::K8V4) {
+                const size_t k_q_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 256u;
+                const size_t k_s_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 8u;
+                const size_t v_q_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 128u;
+                const size_t v_s_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 8u;
+                alloc_dev(d_k8_q_[l], k_q_n, "d_k8_q");
+                alloc_dev(d_k8_s_[l], k_s_n, "d_k8_s");
+                alloc_dev(d_v4_q_[l], v_q_n, "d_v4_q");
+                alloc_dev(d_v4_s_[l], v_s_n, "d_v4_s");
+                qsa_kv_bytes += k_q_n * sizeof(int8_t) + k_s_n * sizeof(half)
+                              + v_q_n * sizeof(uint8_t) + v_s_n * sizeof(half);
+            } else {
+                const size_t kv_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 256u;
+                alloc_dev(d_k_caches_[l], kv_n, "d_k_cache");
+                alloc_dev(d_v_caches_[l], kv_n, "d_v_cache");
+                qsa_kv_bytes += 2u * kv_n * sizeof(half);
+            }
         } else {
             lw.attn_qkv_gate  = require_tensor(loader, p + "attn_qkv_gate.weight");
             lw.ssm_conv1d     = require_tensor(loader, p + "ssm_conv1d.weight");
@@ -401,6 +423,15 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
                     static_cast<double>(ple_snap_bytes) / (1024.0 * 1024.0));
     }
 
+    if (qsa_layer_count > 0u) {
+        const double fp16_bytes = static_cast<double>(qsa_layer_count) * static_cast<double>(cfg_.max_seq_len) * 2.0 * 2.0 * 256.0 * sizeof(half);
+        const double cur_mib    = static_cast<double>(qsa_kv_bytes) / (1024.0 * 1024.0);
+        const double saved_mib  = std::max(0.0, fp16_bytes - static_cast<double>(qsa_kv_bytes)) / (1024.0 * 1024.0);
+        std::printf("[QSA KV] format=%s | ctx=%u | VRAM=%.1f MiB (saved %.1f MiB vs FP16)\n",
+                    (cfg_.kv_mode == KvCacheMode::K8V4) ? "k8v4" : "fp16",
+                    cfg_.max_seq_len, cur_mib, saved_mib);
+    }
+
     reset_state();
     for (auto& row : static_hot_slot_) row.fill(-1);
 }
@@ -479,6 +510,10 @@ Qwen4Model::~Qwen4Model() {
 
     for (auto*& p : d_k_caches_)    free_dev(p);
     for (auto*& p : d_v_caches_)    free_dev(p);
+    for (auto*& p : d_k8_q_)        free_dev(p);
+    for (auto*& p : d_k8_s_)        free_dev(p);
+    for (auto*& p : d_v4_q_)        free_dev(p);
+    for (auto*& p : d_v4_s_)        free_dev(p);
 
     free_pinned(h_ple_embd_pinned_);
     free_dev(d_ple_embd_);     free_dev(d_ple_k_8192_);  free_dev(d_ple_v_2048_);
@@ -774,15 +809,27 @@ ForwardStats Qwen4Model::forward_token(int32_t token_id, uint32_t pos, const Sam
             gpu_matvec(lw.attn_k->data, lw.attn_k->dtype, d_branch_in_, d_k_tmp_512_, H, 512, 1.0f, false, stream_);
             gpu_matvec(lw.attn_v->data, lw.attn_v->dtype, d_branch_in_, d_v_tmp_512_, H, 512, 1.0f, false, stream_);
 
-            gpu_qsa_decode_step(
-                d_qkv_gate_, d_k_tmp_512_, d_v_tmp_512_,
-                static_cast<const float*>(lw.attn_q_norm->data),
-                static_cast<const float*>(lw.attn_k_norm->data),
-                d_k_caches_[l], d_v_caches_[l],
-                d_q_tmp_4096_, d_attn_tmp_4096_,
-                pos, cfg_.max_seq_len, cfg_.rope_dim, cfg_.rope_freq_base, cfg_.rms_eps,
-                af.qsa_rope_interleaved, af.qsa_kv_mod, stream_
-            );
+            if (cfg_.kv_mode == KvCacheMode::K8V4) {
+                gpu_qsa_decode_step_k8v4(
+                    d_qkv_gate_, d_k_tmp_512_, d_v_tmp_512_,
+                    static_cast<const float*>(lw.attn_q_norm->data),
+                    static_cast<const float*>(lw.attn_k_norm->data),
+                    d_k8_q_[l], d_k8_s_[l], d_v4_q_[l], d_v4_s_[l],
+                    d_q_tmp_4096_, d_attn_tmp_4096_,
+                    pos, cfg_.max_seq_len, cfg_.rope_dim, cfg_.rope_freq_base, cfg_.rms_eps,
+                    af.qsa_rope_interleaved, af.qsa_kv_mod, stream_
+                );
+            } else {
+                gpu_qsa_decode_step(
+                    d_qkv_gate_, d_k_tmp_512_, d_v_tmp_512_,
+                    static_cast<const float*>(lw.attn_q_norm->data),
+                    static_cast<const float*>(lw.attn_k_norm->data),
+                    d_k_caches_[l], d_v_caches_[l],
+                    d_q_tmp_4096_, d_attn_tmp_4096_,
+                    pos, cfg_.max_seq_len, cfg_.rope_dim, cfg_.rope_freq_base, cfg_.rms_eps,
+                    af.qsa_rope_interleaved, af.qsa_kv_mod, stream_
+                );
+            }
             gpu_matvec(lw.attn_output->data, lw.attn_output->dtype, d_attn_tmp_4096_, d_branch_out_, 4096, H, 1.0f, false, stream_);
         } else {
             gpu_matvec(lw.attn_qkv_gate->data, lw.attn_qkv_gate->dtype, d_branch_in_, d_qkv_gate_, H, 12288, 1.0f, false, stream_);
@@ -1834,6 +1881,105 @@ float Qwen4Model::self_test_fused_hc_kernel() {
     return max_e;
 }
 
+float Qwen4Model::self_test_k8v4_qsa() {
+    constexpr uint32_t kSeq   = 32u;
+    constexpr uint32_t kBatch = 4u;
+    constexpr uint32_t kPos   = 12u;
+
+    std::vector<float> h_qg(static_cast<size_t>(kPos + kBatch) * 8192u);
+    std::vector<float> h_k(static_cast<size_t>(kPos + kBatch) * 512u);
+    std::vector<float> h_v(static_cast<size_t>(kPos + kBatch) * 512u);
+    std::vector<float> h_qn(256u, 1.0f), h_kn(256u, 1.0f);
+
+    for (size_t i = 0; i < h_qg.size(); ++i) h_qg[i] = 0.25f * std::sin(static_cast<float>(i) * 0.017f);
+    for (size_t i = 0; i < h_k.size(); ++i)  h_k[i]  = 0.5f * std::cos(static_cast<float>(i) * 0.031f);
+    for (size_t i = 0; i < h_v.size(); ++i)  h_v[i]  = 0.4f * std::sin(static_cast<float>(i) * 0.023f);
+
+    float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_qn = nullptr, *d_kn = nullptr;
+    float *d_qt = nullptr, *d_o16 = nullptr, *d_o84 = nullptr;
+    half  *d_kf = nullptr, *d_vf = nullptr, *d_ks = nullptr, *d_vs = nullptr;
+    int8_t* d_kq = nullptr;
+    uint8_t* d_vq = nullptr;
+    uint32_t* d_p = nullptr;
+
+    alloc_dev(d_qg, h_qg.size(), "stkv qg");
+    alloc_dev(d_k,  h_k.size(),  "stkv k");
+    alloc_dev(d_v,  h_v.size(),  "stkv v");
+    alloc_dev(d_qn, 256u,        "stkv qn");
+    alloc_dev(d_kn, 256u,        "stkv kn");
+    alloc_dev(d_qt, kBatch * 4096u, "stkv qt");
+    alloc_dev(d_o16, kBatch * 4096u, "stkv o16");
+    alloc_dev(d_o84, kBatch * 4096u, "stkv o84");
+    alloc_dev(d_kf, kSeq * 2u * 256u, "stkv kf");
+    alloc_dev(d_vf, kSeq * 2u * 256u, "stkv vf");
+    alloc_dev(d_kq, kSeq * 2u * 256u, "stkv kq");
+    alloc_dev(d_ks, kSeq * 2u * 8u,   "stkv ks");
+    alloc_dev(d_vq, kSeq * 2u * 128u, "stkv vq");
+    alloc_dev(d_vs, kSeq * 2u * 8u,   "stkv vs");
+    alloc_dev(d_p,  1u,               "stkv pos");
+
+    check_cuda_m(cudaMemcpyAsync(d_qg, h_qg.data(), h_qg.size() * sizeof(float), cudaMemcpyHostToDevice, stream_), "stkv H2D qg");
+    check_cuda_m(cudaMemcpyAsync(d_k,  h_k.data(),  h_k.size()  * sizeof(float), cudaMemcpyHostToDevice, stream_), "stkv H2D k");
+    check_cuda_m(cudaMemcpyAsync(d_v,  h_v.data(),  h_v.size()  * sizeof(float), cudaMemcpyHostToDevice, stream_), "stkv H2D v");
+    check_cuda_m(cudaMemcpyAsync(d_qn, h_qn.data(), 256u * sizeof(float),        cudaMemcpyHostToDevice, stream_), "stkv H2D qn");
+    check_cuda_m(cudaMemcpyAsync(d_kn, h_kn.data(), 256u * sizeof(float),        cudaMemcpyHostToDevice, stream_), "stkv H2D kn");
+
+    // Seed positions 0..kPos-1
+    for (uint32_t p = 0u; p < kPos; ++p) {
+        gpu_qsa_decode_step(
+            d_qg + static_cast<size_t>(p) * 8192u,
+            d_k  + static_cast<size_t>(p) * 512u,
+            d_v  + static_cast<size_t>(p) * 512u,
+            d_qn, d_kn, d_kf, d_vf, d_qt, d_o16,
+            p, kSeq, cfg_.rope_dim, cfg_.rope_freq_base, cfg_.rms_eps,
+            cfg_.arch.qsa_rope_interleaved, cfg_.arch.qsa_kv_mod, stream_
+        );
+        gpu_qsa_decode_step_k8v4(
+            d_qg + static_cast<size_t>(p) * 8192u,
+            d_k  + static_cast<size_t>(p) * 512u,
+            d_v  + static_cast<size_t>(p) * 512u,
+            d_qn, d_kn, d_kq, d_ks, d_vq, d_vs, d_qt, d_o84,
+            p, kSeq, cfg_.rope_dim, cfg_.rope_freq_base, cfg_.rms_eps,
+            cfg_.arch.qsa_rope_interleaved, cfg_.arch.qsa_kv_mod, stream_
+        );
+    }
+
+    const uint32_t start_p = kPos;
+    check_cuda_m(cudaMemcpyAsync(d_p, &start_p, sizeof(uint32_t), cudaMemcpyHostToDevice, stream_), "stkv H2D pos");
+    gpu_qsa_decode_batch_dpos(
+        d_qg + static_cast<size_t>(kPos) * 8192u,
+        d_k  + static_cast<size_t>(kPos) * 512u,
+        d_v  + static_cast<size_t>(kPos) * 512u,
+        d_qn, d_kn, d_kf, d_vf, d_qt, d_o16, d_p,
+        kBatch, kSeq, cfg_.rope_dim, cfg_.rope_freq_base, cfg_.rms_eps,
+        cfg_.arch.qsa_rope_interleaved, cfg_.arch.qsa_kv_mod, stream_
+    );
+    gpu_qsa_decode_batch_dpos_k8v4(
+        d_qg + static_cast<size_t>(kPos) * 8192u,
+        d_k  + static_cast<size_t>(kPos) * 512u,
+        d_v  + static_cast<size_t>(kPos) * 512u,
+        d_qn, d_kn, d_kq, d_ks, d_vq, d_vs, d_qt, d_o84, d_p,
+        kBatch, kSeq, cfg_.rope_dim, cfg_.rope_freq_base, cfg_.rms_eps,
+        cfg_.arch.qsa_rope_interleaved, cfg_.arch.qsa_kv_mod, stream_
+    );
+
+    std::vector<float> o16(kBatch * 4096u), o84(kBatch * 4096u);
+    check_cuda_m(cudaMemcpyAsync(o16.data(), d_o16, o16.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_), "stkv D2H o16");
+    check_cuda_m(cudaMemcpyAsync(o84.data(), d_o84, o84.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_), "stkv D2H o84");
+    check_cuda_m(cudaStreamSynchronize(stream_), "stkv sync");
+
+    float max_e = 0.0f;
+    for (size_t i = 0; i < o16.size(); ++i) {
+        max_e = std::max(max_e, std::fabs(o16[i] - o84[i]));
+    }
+
+    free_dev(d_qg); free_dev(d_k); free_dev(d_v); free_dev(d_qn); free_dev(d_kn);
+    free_dev(d_qt); free_dev(d_o16); free_dev(d_o84);
+    free_dev(d_kf); free_dev(d_vf); free_dev(d_kq); free_dev(d_ks);
+    free_dev(d_vq); free_dev(d_vs); free_dev(d_p);
+    return max_e;
+}
+
 void Qwen4Model::forward_verify_batch(
     const int32_t* tokens,
     uint32_t       n_tokens,
@@ -1853,7 +1999,9 @@ void Qwen4Model::forward_verify_batch(
     uint32_t*      out_hot_l24_39,
     double*        out_ple_ms,
     double*        out_gpu_l0_23_ms,
-    double*        out_gpu_l24_39_ms
+    double*        out_gpu_l24_39_ms,
+    double*        out_flt_ms,
+    double*        out_gl_ms
 ) {
     const uint32_t H       = cfg_.hidden_dim;
     const uint32_t F       = cfg_.ffn_dim;
@@ -1869,6 +2017,8 @@ void Qwen4Model::forward_verify_batch(
     if (out_ple_ms)        *out_ple_ms        = 0.0;
     if (out_gpu_l0_23_ms)  *out_gpu_l0_23_ms  = 0.0;
     if (out_gpu_l24_39_ms) *out_gpu_l24_39_ms = 0.0;
+    if (out_flt_ms)        *out_flt_ms        = 0.0;
+    if (out_gl_ms)         *out_gl_ms         = 0.0;
     if (out_stage_wait_ms) *out_stage_wait_ms = 0.0;
     if (out_cpu_moe_ms)    *out_cpu_moe_ms    = 0.0;
     if (out_cpu_l0_23_ms)  *out_cpu_l0_23_ms  = 0.0;
@@ -2082,22 +2232,39 @@ void Qwen4Model::forward_verify_batch(
                 gpu_matvec_batch(lw.attn_q->data, lw.attn_q->dtype, d_batch_branch_in_, d_batch_qkv_gate_,  H, 8192, n_tokens, 1.0f, false, stream_);
                 gpu_matvec_batch(lw.attn_k->data, lw.attn_k->dtype, d_batch_branch_in_, d_batch_k_tmp_512_, H, 512,  n_tokens, 1.0f, false, stream_);
                 gpu_matvec_batch(lw.attn_v->data, lw.attn_v->dtype, d_batch_branch_in_, d_batch_v_tmp_512_, H, 512,  n_tokens, 1.0f, false, stream_);
-                gpu_qsa_decode_batch_dpos(
-                    d_batch_qkv_gate_, d_batch_k_tmp_512_, d_batch_v_tmp_512_,
-                    static_cast<const float*>(lw.attn_q_norm->data),
-                    static_cast<const float*>(lw.attn_k_norm->data),
-                    d_k_caches_[l], d_v_caches_[l],
-                    d_batch_qkv_conv_, d_batch_attn_tmp_4096_,
-                    d_cur_pos_, n_tokens, cfg_.max_seq_len, cfg_.rope_dim,
-                    cfg_.rope_freq_base, cfg_.rms_eps,
-                    af.qsa_rope_interleaved, af.qsa_kv_mod, stream_
-                );
+                if (cfg_.kv_mode == KvCacheMode::K8V4) {
+                    gpu_qsa_decode_batch_dpos_k8v4(
+                        d_batch_qkv_gate_, d_batch_k_tmp_512_, d_batch_v_tmp_512_,
+                        static_cast<const float*>(lw.attn_q_norm->data),
+                        static_cast<const float*>(lw.attn_k_norm->data),
+                        d_k8_q_[l], d_k8_s_[l], d_v4_q_[l], d_v4_s_[l],
+                        d_batch_qkv_conv_, d_batch_attn_tmp_4096_,
+                        d_cur_pos_, n_tokens, cfg_.max_seq_len, cfg_.rope_dim,
+                        cfg_.rope_freq_base, cfg_.rms_eps,
+                        af.qsa_rope_interleaved, af.qsa_kv_mod, stream_
+                    );
+                } else {
+                    gpu_qsa_decode_batch_dpos(
+                        d_batch_qkv_gate_, d_batch_k_tmp_512_, d_batch_v_tmp_512_,
+                        static_cast<const float*>(lw.attn_q_norm->data),
+                        static_cast<const float*>(lw.attn_k_norm->data),
+                        d_k_caches_[l], d_v_caches_[l],
+                        d_batch_qkv_conv_, d_batch_attn_tmp_4096_,
+                        d_cur_pos_, n_tokens, cfg_.max_seq_len, cfg_.rope_dim,
+                        cfg_.rope_freq_base, cfg_.rms_eps,
+                        af.qsa_rope_interleaved, af.qsa_kv_mod, stream_
+                    );
+                }
                 gpu_matvec_batch(lw.attn_output->data, lw.attn_output->dtype, d_batch_attn_tmp_4096_, d_batch_branch_out_, 4096, H, n_tokens, 1.0f, false, stream_);
                 emit_moe_pre_and_stage();
             };
 
+            const auto tgl0 = std::chrono::steady_clock::now();
             if (use_graphs) capture_or_launch(gset->pre[l], stream_, emit_qsa_full);
             else emit_qsa_full();
+            if (out_gl_ms) {
+                *out_gl_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tgl0).count();
+            }
         } else {
             auto emit_gdn_full = [&]() {
                 emit_attn_hc();
@@ -2135,8 +2302,12 @@ void Qwen4Model::forward_verify_batch(
                 emit_moe_pre_and_stage();
             };
 
+            const auto tgl0 = std::chrono::steady_clock::now();
             if (use_graphs) capture_or_launch(gset->pre[l], stream_, emit_gdn_full);
             else emit_gdn_full();
+            if (out_gl_ms) {
+                *out_gl_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tgl0).count();
+            }
         }
 
         check_cuda_m(cudaEventRecord(batch_stage_event_, stream_), "record batch_stage");
@@ -2188,8 +2359,12 @@ void Qwen4Model::forward_verify_batch(
                 );
             }
         };
+        const auto tgl_sh0 = std::chrono::steady_clock::now();
         if (use_graphs) capture_or_launch(gset->shexp[l], stream_, emit_shexp);
         else emit_shexp();
+        if (out_gl_ms) {
+            *out_gl_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tgl_sh0).count();
+        }
 
         const auto ts0 = std::chrono::steady_clock::now();
         check_cuda_m(cudaEventSynchronize(batch_stage_event_), "sync batch_stage");
@@ -2210,11 +2385,16 @@ void Qwen4Model::forward_verify_batch(
         int32_t  promo_candidate  = -1;
         uint64_t promo_best_freq  = 0;
 
+        const auto tflt0 = std::chrono::steady_clock::now();
+        const uint32_t n_ev = n_tokens * cfg_.top_k;
+        int32_t local_idx[kMaxVerifyBatch * 8];
+        std::memcpy(local_idx, h_batch_topk_idx_, static_cast<size_t>(n_ev) * sizeof(int32_t));
+
         const bool use_static_hot = ((l < kHotIq3sLayers && static_hot_count_ > 0u) ||
                                      (l >= kHotIq3sLayers && l < kHotLayerLimit && static_hot_iq4xs_count_ > 0u));
         if (l < kHotLayerLimit) {
-            for (uint32_t ev = 0; ev < n_tokens * cfg_.top_k; ++ev) {
-                const int32_t eid = h_batch_topk_idx_[ev];
+            for (uint32_t ev = 0; ev < n_ev; ++ev) {
+                const int32_t eid = local_idx[ev];
                 if (eid >= 0 && eid < 256) {
                     ++expert_freq_[l][static_cast<size_t>(eid)];
                 }
@@ -2223,21 +2403,18 @@ void Qwen4Model::forward_verify_batch(
 
         if (use_static_hot) {
             // ZERO eager GPU launches here — all hot experts run inside graph.shexp[l] on device.
-            for (uint32_t t = 0; t < n_tokens; ++t) {
-                for (uint32_t k = 0; k < cfg_.top_k; ++k) {
-                    const uint32_t ev  = t * cfg_.top_k + k;
-                    const int32_t  eid = h_batch_topk_idx_[ev];
-                    if (eid < 0 || eid >= static_cast<int32_t>(cfg_.num_experts)) {
-                        cold_idx_buf[ev] = -1;
-                        continue;
-                    }
-                    if (static_hot_slot_[l][static_cast<size_t>(eid)] >= 0) {
-                        cold_idx_buf[ev] = -1;
-                        ++hot_evals_layer;
-                    } else {
-                        cold_idx_buf[ev] = eid;
-                        ++cold_evals_layer;
-                    }
+            for (uint32_t ev = 0; ev < n_ev; ++ev) {
+                const int32_t eid = local_idx[ev];
+                if (eid < 0 || eid >= static_cast<int32_t>(cfg_.num_experts)) {
+                    cold_idx_buf[ev] = -1;
+                    continue;
+                }
+                if (static_hot_slot_[l][static_cast<size_t>(eid)] >= 0) {
+                    cold_idx_buf[ev] = -1;
+                    ++hot_evals_layer;
+                } else {
+                    cold_idx_buf[ev] = eid;
+                    ++cold_evals_layer;
                 }
             }
         } else if (use_hot_cache) {
@@ -2338,8 +2515,11 @@ void Qwen4Model::forward_verify_batch(
         if (l >= kHotIq3sLayers && out_hot_l24_39) *out_hot_l24_39 += hot_evals_layer;
         out_total_experts += n_tokens * cfg_.top_k;
 
+        if (out_flt_ms) {
+            *out_flt_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tflt0).count();
+        }
         if (cold_evals_layer > 0) {
-            const int32_t* idx_ptr = (use_hot_cache || use_static_hot) ? cold_idx_buf : h_batch_topk_idx_;
+            const int32_t* idx_ptr = (use_hot_cache || use_static_hot) ? cold_idx_buf : local_idx;
             const bool     want_pt = (out_cpu_p1_ms || out_cpu_p2_ms);
             PassTimings    pt{};
             const auto tc0 = std::chrono::steady_clock::now();
@@ -2423,8 +2603,12 @@ void Qwen4Model::forward_verify_batch(
         gpu_matvec_batch(output_weight_->data, output_weight_->dtype, d_batch_branch_in_, d_batch_logits_, H, cfg_.vocab_size, n_tokens, 1.0f, false, stream_);
         gpu_argmax_batch(d_batch_logits_, cfg_.vocab_size, n_tokens, d_batch_argmax_, stream_);
     };
+    const auto tgl_out0 = std::chrono::steady_clock::now();
     if (use_graphs) capture_or_launch(gset->out_all, stream_, emit_out_all);
     else emit_out_all();
+    if (out_gl_ms) {
+        *out_gl_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tgl_out0).count();
+    }
 }
 
 int32_t Qwen4Model::prefill_with_mtp(
@@ -3133,7 +3317,8 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         &res.hot_experts_sum, &res.stage_wait_ms, &res.cpu_moe_ms,
         &res.cpu_l0_23_ms, &res.cpu_l24_39_ms, &res.cpu_p1_ms, &res.cpu_p2_ms,
         &res.hot_l0_23_sum, &res.hot_l24_39_sum, &res.ple_ms,
-        &res.gpu_l0_23_ms, &res.gpu_l24_39_ms
+        &res.gpu_l0_23_ms, &res.gpu_l24_39_ms,
+        &res.misc_flt_ms, &res.misc_gl_ms
     );
     const auto t_after_batch = std::chrono::steady_clock::now();
 
@@ -3312,8 +3497,6 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         res.ple_submit_ms       = ple_after.async_submit_ms - ple_before.async_submit_ms;
         res.ple_wait_ms         = ple_after.async_wait_ms   - ple_before.async_wait_ms;
     }
-    res.misc_flt_ms = std::max(0.0, (std::chrono::duration<double, std::milli>(t_after_batch - t_draft_end).count()) - (res.stage_wait_ms + res.cpu_moe_ms + res.ple_ms));
-    res.misc_gl_ms  = std::max(0.0, res.verify_ms - (res.stage_wait_ms + res.cpu_moe_ms + res.lm_sync_ms + res.mtp_refresh_ms + res.ple_ms) - res.misc_flt_ms);
     if (use_bandit) {
         // For flat 1-pass DFlash2, credit the selected macro arm k_cap (not post-truncated K)
         const uint32_t obs_arm = verify_cost_.flat_draft_cost ? bandit_arm : K;
