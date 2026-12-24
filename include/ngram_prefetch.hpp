@@ -13,6 +13,7 @@
 #include <malloc.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,11 +27,17 @@
 namespace qwen4 {
 
 struct PleCacheStats {
-    uint64_t hits          = 0;
-    uint64_t misses        = 0;
-    uint64_t read_errors   = 0;
-    size_t   capacity_rows = 0;
-    bool     direct_io     = false;
+    uint64_t hits                 = 0;
+    uint64_t misses               = 0;
+    uint64_t read_errors          = 0;
+    uint64_t async_queued         = 0;
+    uint64_t async_sync_complete  = 0;
+    uint64_t async_pending_io     = 0;
+    uint64_t fallback_sync_misses = 0;
+    double   async_submit_ms      = 0.0;
+    double   async_wait_ms        = 0.0;
+    size_t   capacity_rows        = 0;
+    bool     direct_io            = false;
 };
 
 struct NgramTableView {
@@ -91,7 +98,13 @@ public:
           clock_(std::exchange(other.clock_, 0)),
           hits_(std::exchange(other.hits_, 0)),
           misses_(std::exchange(other.misses_, 0)),
-          read_errors_(std::exchange(other.read_errors_, 0)) {}
+          read_errors_(std::exchange(other.read_errors_, 0)),
+          async_queued_(std::exchange(other.async_queued_, 0)),
+          async_sync_complete_(std::exchange(other.async_sync_complete_, 0)),
+          async_pending_io_(std::exchange(other.async_pending_io_, 0)),
+          fallback_sync_misses_(std::exchange(other.fallback_sync_misses_, 0)),
+          async_submit_ms_(std::exchange(other.async_submit_ms_, 0.0)),
+          async_wait_ms_(std::exchange(other.async_wait_ms_, 0.0)) {}
 
     NgramPrefetcher& operator=(NgramPrefetcher&& other) noexcept {
         if (this != &other) {
@@ -113,8 +126,14 @@ public:
             async_slots_         = std::move(other.async_slots_);
             clock_               = std::exchange(other.clock_, 0);
             hits_                = std::exchange(other.hits_, 0);
-            misses_              = std::exchange(other.misses_, 0);
-            read_errors_         = std::exchange(other.read_errors_, 0);
+            misses_               = std::exchange(other.misses_, 0);
+            read_errors_          = std::exchange(other.read_errors_, 0);
+            async_queued_         = std::exchange(other.async_queued_, 0);
+            async_sync_complete_  = std::exchange(other.async_sync_complete_, 0);
+            async_pending_io_     = std::exchange(other.async_pending_io_, 0);
+            fallback_sync_misses_ = std::exchange(other.fallback_sync_misses_, 0);
+            async_submit_ms_      = std::exchange(other.async_submit_ms_, 0.0);
+            async_wait_ms_        = std::exchange(other.async_wait_ms_, 0.0);
         }
         return *this;
     }
@@ -129,10 +148,16 @@ public:
         last_use_.clear();
         data_slab_.clear();
         async_pending_count_ = 0;
-        clock_               = 0;
-        hits_                = 0;
-        misses_              = 0;
-        read_errors_         = 0;
+        clock_                = 0;
+        hits_                 = 0;
+        misses_               = 0;
+        read_errors_          = 0;
+        async_queued_         = 0;
+        async_sync_complete_  = 0;
+        async_pending_io_     = 0;
+        fallback_sync_misses_ = 0;
+        async_submit_ms_      = 0.0;
+        async_wait_ms_        = 0.0;
 
         if (view_.is_direct_io() && view_.row_bytes > 0) {
             const size_t way_bytes = kWays * view_.row_bytes;
@@ -175,7 +200,12 @@ public:
     }
 
     [[nodiscard]] PleCacheStats stats() const noexcept {
-        return PleCacheStats{hits_, misses_, read_errors_, num_sets_ * kWays, view_.is_direct_io()};
+        return PleCacheStats{
+            hits_, misses_, read_errors_,
+            async_queued_, async_sync_complete_, async_pending_io_, fallback_sync_misses_,
+            async_submit_ms_, async_wait_ms_,
+            num_sets_ * kWays, view_.is_direct_io()
+        };
     }
 
     bool prefetch_rows(std::span<const uint64_t> row_indices) const noexcept {
@@ -217,6 +247,7 @@ public:
             return;
         }
 
+        const auto t_sub0 = std::chrono::steady_clock::now();
         if (async_pending_count_ > 0u) {
             wait_prefetch_async();
         }
@@ -282,16 +313,21 @@ public:
             if (ok) {
                 slot.io_ok      = true;
                 slot.sync_bytes = got;
+                ++async_sync_complete_;
             } else {
                 const DWORD err = GetLastError();
                 if (err == ERROR_IO_PENDING) {
                     slot.pending = true;
+                    ++async_pending_io_;
                 } else {
                     slot.last_err = err;
                 }
             }
+            ++async_queued_;
             ++async_pending_count_;
         }
+        const auto t_sub1 = std::chrono::steady_clock::now();
+        async_submit_ms_ += std::chrono::duration<double, std::milli>(t_sub1 - t_sub0).count();
     }
 
     // Waits in parallel for all pending OVERLAPPED batch reads and populates the 256 MiB 8-way LRU cache.
@@ -299,6 +335,7 @@ public:
         if (async_pending_count_ == 0u) {
             return;
         }
+        const auto t_wt0 = std::chrono::steady_clock::now();
 
         // Wait in chunks of MAXIMUM_WAIT_OBJECTS (64)
         std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> wait_handles{};
@@ -353,6 +390,8 @@ public:
             slot.io_ok   = false;
         }
         async_pending_count_ = 0u;
+        const auto t_wt1 = std::chrono::steady_clock::now();
+        async_wait_ms_ += std::chrono::duration<double, std::milli>(t_wt1 - t_wt0).count();
     }
 
     // Reads a quantized row via the 256 MiB 8-way LRU cache (direct Win32 OVERLAPPED) or mmap fallback.
@@ -379,6 +418,7 @@ public:
 
         // Miss: synchronous OVERLAPPED fallback (mandatory when handle uses FILE_FLAG_OVERLAPPED)
         ++misses_;
+        ++fallback_sync_misses_;
         const uint64_t off         = view_.file_offset + row_idx * view_.row_bytes;
         const uint64_t aligned_off = off & ~uint64_t(kSectorAlign - 1u);
         const size_t   head_pad    = static_cast<size_t>(off - aligned_off);
@@ -545,9 +585,15 @@ private:
     size_t                 async_pending_count_ = 0;
     std::vector<AsyncSlot> async_slots_;
     uint64_t               clock_               = 0;
-    uint64_t               hits_                = 0;
-    uint64_t               misses_              = 0;
-    uint64_t               read_errors_         = 0;
+    uint64_t               hits_                 = 0;
+    uint64_t               misses_               = 0;
+    uint64_t               read_errors_          = 0;
+    uint64_t               async_queued_         = 0;
+    uint64_t               async_sync_complete_  = 0;
+    uint64_t               async_pending_io_     = 0;
+    uint64_t               fallback_sync_misses_ = 0;
+    double                 async_submit_ms_      = 0.0;
+    double                 async_wait_ms_        = 0.0;
 };
 
 } // namespace qwen4

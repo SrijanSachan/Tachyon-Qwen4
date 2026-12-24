@@ -55,17 +55,70 @@ struct BenchRun {
     double               avg_ingest_ms   = 0.0;
     double               avg_sample_ms   = 0.0;
     double               avg_ple_ms      = 0.0;
-    double               avg_draft_k    = 0.0;
-    double               suffix_pct     = 0.0;
+    double               avg_gpu_l0_23   = 0.0;
+    double               avg_gpu_l24_39  = 0.0;
+    double               avg_draft_blk   = 0.0;
+    double               avg_draft_lm    = 0.0;
+    double               avg_draft_sel   = 0.0;
+    double               avg_misc_flt    = 0.0;
+    double               avg_misc_gl     = 0.0;
+    double               avg_ple_q       = 0.0;
+    double               avg_ple_sync    = 0.0;
+    double               avg_ple_pend    = 0.0;
+    double               avg_ple_fb      = 0.0;
+    double               avg_ple_sub_ms  = 0.0;
+    double               avg_ple_wait_ms = 0.0;
+    double               avg_draft_k     = 0.0;
+    double               suffix_pct      = 0.0;
 };
 
 void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCorePool& pool) {
     // 1. Measure raw RTX 4050 VRAM read bandwidth directly on Tier-1 output.weight (~417 MB, >> 24 MB L2)
     double vram_gbs = 0.0;
+    double q6_n1_ms = 0.0, q6_n1_gbs = 0.0, q6_n4_ms = 0.0, q6_n4_gbs = 0.0;
+    double q8_n1_ms = 0.0, q8_n1_gbs = 0.0, q8_n4_ms = 0.0, q8_n4_gbs = 0.0;
     if (const auto* out_w = loader.find_tensor("output.weight"); out_w && out_w->data) {
         cudaStream_t st = nullptr;
         cudaStreamCreate(&st);
         vram_gbs = qwen4::gpu_probe_read_bandwidth_gbs(out_w->data, out_w->nbytes, st);
+
+        auto probe_mv = [&](const qwen4::TensorDescriptor* td, uint32_t bn, double& out_ms, double& out_gbs) {
+            if (!td || !td->data || td->ne[0] <= 0 || td->ne[1] <= 0) return;
+            const uint32_t in_d  = static_cast<uint32_t>(td->ne[0]);
+            const uint32_t out_d = static_cast<uint32_t>(td->ne[1]);
+            float* d_x = nullptr;
+            float* d_y = nullptr;
+            if (cudaMalloc(&d_x, static_cast<size_t>(bn) * in_d * sizeof(float)) != cudaSuccess) return;
+            if (cudaMalloc(&d_y, static_cast<size_t>(bn) * out_d * sizeof(float)) != cudaSuccess) { cudaFree(d_x); return; }
+            cudaMemsetAsync(d_x, 0, static_cast<size_t>(bn) * in_d * sizeof(float), st);
+            qwen4::gpu_matvec_batch(td->data, td->dtype, d_x, d_y, in_d, out_d, bn, 1.0f, false, st);
+            cudaStreamSynchronize(st);
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            constexpr int kReps = 12;
+            cudaEventRecord(e0, st);
+            for (int r = 0; r < kReps; ++r) {
+                qwen4::gpu_matvec_batch(td->data, td->dtype, d_x, d_y, in_d, out_d, bn, 1.0f, false, st);
+            }
+            cudaEventRecord(e1, st);
+            cudaEventSynchronize(e1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            out_ms  = static_cast<double>(ms) / kReps;
+            out_gbs = (out_ms > 0.0) ? (static_cast<double>(td->nbytes) / (out_ms * 1e6)) : 0.0;
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            cudaFree(d_x);
+            cudaFree(d_y);
+        };
+
+        probe_mv(out_w, 1u, q6_n1_ms, q6_n1_gbs);
+        probe_mv(out_w, 4u, q6_n4_ms, q6_n4_gbs);
+        if (const auto* q8_w = loader.find_tensor("blk.0.attn_qkv.weight"); q8_w && q8_w->data) {
+            probe_mv(q8_w, 1u, q8_n1_ms, q8_n1_gbs);
+            probe_mv(q8_w, 4u, q8_n4_ms, q8_n4_gbs);
+        }
         cudaStreamDestroy(st);
     }
 
@@ -253,6 +306,14 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
     std::printf("\n=== System 0 Hardware Roofline Probe ===\n");
     std::printf("  RTX 4050 VRAM Read BW (output.weight)  : %.1f GB/s  -> 2.39 GB backbone floor = %.1f ms\n",
                 vram_gbs, min_gpu_k2_ms);
+    if (q6_n1_ms > 0.0 || q8_n1_ms > 0.0) {
+        std::printf("    Q6_K output.weight GEMV              : N=1 %.2f ms (%.1f GB/s) | N=4 %.2f ms (%.1f GB/s)\n",
+                    q6_n1_ms, q6_n1_gbs, q6_n4_ms, q6_n4_gbs);
+        if (q8_n1_ms > 0.0) {
+            std::printf("    Q8_0 blk.0.attn_qkv GEMV             : N=1 %.2f ms (%.1f GB/s) | N=4 %.2f ms (%.1f GB/s)\n",
+                        q8_n1_ms, q8_n1_gbs, q8_n4_ms, q8_n4_gbs);
+        }
+    }
     std::printf("  Ryzen 7 DDR5 Read BW  (440 MB mmap)    : %.1f GB/s  -> 1.05 GB K=2 MoE floor  = %.1f ms\n",
                 ddr5_gbs, min_cpu_k2_ms);
     std::printf("  K=2 Theoretical Bandwidth Ceiling      : %.1f tok/s (at 2.69 tok/rnd, 0 overhead)\n",
@@ -366,6 +427,19 @@ BenchRun run_generation(
     double   ingest_ms_acc   = 0.0;
     double   sample_ms_acc   = 0.0;
     double   ple_ms_acc      = 0.0;
+    double   gpu_l0_23_acc   = 0.0;
+    double   gpu_l24_39_acc  = 0.0;
+    double   draft_blk_acc   = 0.0;
+    double   draft_lm_acc    = 0.0;
+    double   draft_sel_acc   = 0.0;
+    double   misc_flt_acc    = 0.0;
+    double   misc_gl_acc     = 0.0;
+    double   ple_q_acc       = 0.0;
+    double   ple_sync_acc    = 0.0;
+    double   ple_pend_acc    = 0.0;
+    double   ple_fb_acc      = 0.0;
+    double   ple_sub_ms_acc  = 0.0;
+    double   ple_wait_ms_acc = 0.0;
     uint64_t suffix_rounds   = 0;
 
     auto emit = [&](int32_t tid) -> bool {
@@ -399,6 +473,19 @@ BenchRun run_generation(
             ingest_ms_acc   += sr.ingest_ms;
             sample_ms_acc   += sr.sample_ms;
             ple_ms_acc      += sr.ple_ms;
+            gpu_l0_23_acc   += sr.gpu_l0_23_ms;
+            gpu_l24_39_acc  += sr.gpu_l24_39_ms;
+            draft_blk_acc   += sr.draft_blk_ms;
+            draft_lm_acc    += sr.draft_lm_ms;
+            draft_sel_acc   += sr.draft_sel_ms;
+            misc_flt_acc    += sr.misc_flt_ms;
+            misc_gl_acc     += sr.misc_gl_ms;
+            ple_q_acc       += sr.ple_async_q;
+            ple_sync_acc    += sr.ple_async_sync;
+            ple_pend_acc    += sr.ple_async_pend;
+            ple_fb_acc      += sr.ple_fallback_misses;
+            ple_sub_ms_acc  += sr.ple_submit_ms;
+            ple_wait_ms_acc += sr.ple_wait_ms;
             total_accepted += sr.accepted_drafts;
             total_drafted  += sr.drafted_count;
             uniq_exps_acc  += sr.unique_experts_sum;
@@ -447,6 +534,19 @@ BenchRun run_generation(
         out.avg_ingest_ms   = rounds > 0 ? (ingest_ms_acc / rounds) : 0.0;
         out.avg_sample_ms   = rounds > 0 ? (sample_ms_acc / rounds) : 0.0;
         out.avg_ple_ms      = rounds > 0 ? (ple_ms_acc / rounds) : 0.0;
+        out.avg_gpu_l0_23   = rounds > 0 ? (gpu_l0_23_acc / rounds) : 0.0;
+        out.avg_gpu_l24_39  = rounds > 0 ? (gpu_l24_39_acc / rounds) : 0.0;
+        out.avg_draft_blk   = rounds > 0 ? (draft_blk_acc / rounds) : 0.0;
+        out.avg_draft_lm    = rounds > 0 ? (draft_lm_acc / rounds) : 0.0;
+        out.avg_draft_sel   = rounds > 0 ? (draft_sel_acc / rounds) : 0.0;
+        out.avg_misc_flt    = rounds > 0 ? (misc_flt_acc / rounds) : 0.0;
+        out.avg_misc_gl     = rounds > 0 ? (misc_gl_acc / rounds) : 0.0;
+        out.avg_ple_q       = rounds > 0 ? (ple_q_acc / rounds) : 0.0;
+        out.avg_ple_sync    = rounds > 0 ? (ple_sync_acc / rounds) : 0.0;
+        out.avg_ple_pend    = rounds > 0 ? (ple_pend_acc / rounds) : 0.0;
+        out.avg_ple_fb      = rounds > 0 ? (ple_fb_acc / rounds) : 0.0;
+        out.avg_ple_sub_ms  = rounds > 0 ? (ple_sub_ms_acc / rounds) : 0.0;
+        out.avg_ple_wait_ms = rounds > 0 ? (ple_wait_ms_acc / rounds) : 0.0;
         out.avg_draft_k    = rounds > 0 ? (static_cast<double>(total_drafted) / rounds) : 0.0;
         out.suffix_pct     = rounds > 0 ? (100.0 * suffix_rounds / rounds) : 0.0;
     }
@@ -961,7 +1061,7 @@ int main(int argc, char** argv) {
                     st.ram_mmap ? "read-only mmap" : (st.ram_locked ? "VirtualLock" : "unlocked"));
         std::printf("[Engine] Tier 3 (NVMe): %zu tensors | %.2f GiB (%s)\n",
                     st.nvme_tensors, st.nvme_bytes / GiB,
-                    st.nvme_direct ? "direct Win32 + 64 MiB 8-way LRU" : "mmap fallback");
+                    st.nvme_direct ? "direct Win32 + 256 MiB 8-way LRU" : "mmap fallback");
 
         qwen4::GgufTokenizer tokenizer;
         tokenizer.load(loader.primary_gguf_ctx());
@@ -1025,6 +1125,11 @@ int main(int argc, char** argv) {
             probe_hardware_roofline(loader, pool);
         }
         model.self_test_strike2_kernels();
+        {
+            const float hc_err = model.self_test_fused_hc_kernel();
+            std::printf("[SelfTest] Fused HC Kernel              : %s (max_err=%.2e)\n",
+                        (hc_err >= 0.0f && hc_err < 1e-5f) ? "PASS" : "FAIL", hc_err);
+        }
         std::printf("[SelfTest] SuffixMatcher Longest-Match  : %s\n",
                     qwen4::SuffixMatcher::self_test() ? "PASS" : "FAIL");
 
@@ -1218,8 +1323,8 @@ int main(int argc, char** argv) {
                 const auto ra600 = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
                 const double a600_other = ra600.avg_verify_ms - (ra600.avg_stage_ms + ra600.avg_cpu_moe_ms + ra600.avg_lm_sync_ms + ra600.avg_mtp_ref_ms);
                 const double ra600_ovh = ra600.avg_cpu_moe_ms - ra600.avg_cpu_p1_ms - ra600.avg_cpu_p2_ms;
-                std::printf("  [Adapt+Suf spin=600us] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                            ra600.tok_s, ra600.tok_s / std::max(r0.tok_s, 1e-6),
+                std::printf("  [Adapt+Suf spin=600us] %.2f tok/s (%.2fx | ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            ra600.tok_s, ra600.tok_s / std::max(r0.tok_s, 1e-6), ra600.avg_draft_ms + ra600.avg_verify_ms,
                             ra600.accept_rate, ra600.avg_emitted, ra600.avg_draft_k, ra600.suffix_pct, ra600.avg_uniq_exps, ra600.hot_l0_23_pct, ra600.hot_l24_39_pct,
                             ra600.avg_draft_ms, ra600.avg_verify_ms,
                             ra600.avg_stage_ms, ra600.avg_cpu_moe_ms, ra600.avg_lm_sync_ms, ra600.avg_mtp_ref_ms, a600_other);
@@ -1228,17 +1333,30 @@ int main(int argc, char** argv) {
                 std::printf("      -> oth breakdown: sample=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
                             ra600.avg_sample_ms, ra600.avg_rollback_ms, ra600.avg_ingest_ms, ra600.avg_ple_ms,
                             std::max(0.0, a600_other - ra600.avg_ple_ms));
+                std::printf("      -> gpu/draft xray: gpu(L0-23=%.1fms L24-39=%.1fms) | draft(blk=%.1f lm=%.1f sel=%.1f) | misc(flt=%.1f gl=%.1f) | ple(q=%.1f sync=%.1f pend=%.1f fb=%.1f sub=%.1fms wt=%.1fms)\n",
+                            ra600.avg_gpu_l0_23, ra600.avg_gpu_l24_39,
+                            ra600.avg_draft_blk, ra600.avg_draft_lm, ra600.avg_draft_sel,
+                            ra600.avg_misc_flt, ra600.avg_misc_gl,
+                            ra600.avg_ple_q, ra600.avg_ple_sync, ra600.avg_ple_pend, ra600.avg_ple_fb,
+                            ra600.avg_ple_sub_ms, ra600.avg_ple_wait_ms);
                 best_s = std::max(best_s, ra600.tok_s);
 
                 const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
                 const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
-                std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                            ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras.hot_l0_23_pct, ras.hot_l24_39_pct,
+                std::printf("  [Stoch Adapt+Suf] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            ras.tok_s, ras.avg_draft_ms + ras.avg_verify_ms,
+                            ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras.hot_l0_23_pct, ras.hot_l24_39_pct,
                             ras.avg_draft_ms, ras.avg_verify_ms,
                             ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
                 std::printf("      -> oth breakdown: sample=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
                             ras.avg_sample_ms, ras.avg_rollback_ms, ras.avg_ingest_ms, ras.avg_ple_ms,
                             std::max(0.0, as_other - ras.avg_ple_ms));
+                std::printf("      -> gpu/draft xray: gpu(L0-23=%.1fms L24-39=%.1fms) | draft(blk=%.1f lm=%.1f sel=%.1f) | misc(flt=%.1f gl=%.1f) | ple(q=%.1f sync=%.1f pend=%.1f fb=%.1f sub=%.1fms wt=%.1fms)\n",
+                            ras.avg_gpu_l0_23, ras.avg_gpu_l24_39,
+                            ras.avg_draft_blk, ras.avg_draft_lm, ras.avg_draft_sel,
+                            ras.avg_misc_flt, ras.avg_misc_gl,
+                            ras.avg_ple_q, ras.avg_ple_sync, ras.avg_ple_pend, ras.avg_ple_fb,
+                            ras.avg_ple_sub_ms, ras.avg_ple_wait_ms);
 
                 // Phase D3: ReflexBandit A/B
                 sc.use_reflex_bandit = true;
@@ -1246,8 +1364,8 @@ int main(int argc, char** argv) {
 
                 const auto rbg = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
                 const auto bg  = model.reflex_bandit();
-                std::printf("  [ReflexBandit Greedy] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
-                            rbg.tok_s, rbg.tok_s / std::max(r0.tok_s, 1e-6),
+                std::printf("  [ReflexBandit Greedy] %.2f tok/s (%.2fx | ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
+                            rbg.tok_s, rbg.tok_s / std::max(r0.tok_s, 1e-6), rbg.avg_draft_ms + rbg.avg_verify_ms,
                             rbg.accept_rate, rbg.avg_emitted, rbg.avg_draft_k);
                 if (use_dflash2) {
                     std::printf("%llu/%llu/%llu/%llu/%llu/%llu\n",
@@ -1267,8 +1385,9 @@ int main(int argc, char** argv) {
 
                 const auto rbs = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
                 const auto bs  = model.reflex_bandit();
-                std::printf("  [ReflexBandit Stoch ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
-                            rbs.tok_s, rbs.accept_rate, rbs.avg_emitted, rbs.avg_draft_k);
+                std::printf("  [ReflexBandit Stoch ] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
+                            rbs.tok_s, rbs.avg_draft_ms + rbs.avg_verify_ms,
+                            rbs.accept_rate, rbs.avg_emitted, rbs.avg_draft_k);
                 if (use_dflash2) {
                     std::printf("%llu/%llu/%llu/%llu/%llu/%llu\n",
                                 static_cast<unsigned long long>(bs.arm_pulls[0]),
@@ -1299,8 +1418,9 @@ int main(int argc, char** argv) {
                 const auto rt = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
                 model.set_turbo_tail_skip(false);
                 const double t_other = rt.avg_verify_ms - (rt.avg_stage_ms + rt.avg_cpu_moe_ms + rt.avg_lm_sync_ms + rt.avg_mtp_ref_ms);
-                std::printf("  [Turbo TailSkip-M1] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                            rt.tok_s, rt.accept_rate, rt.avg_emitted, rt.avg_draft_k, rt.suffix_pct, rt.avg_uniq_exps,
+                std::printf("  [Turbo TailSkip-M1] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            rt.tok_s, rt.avg_draft_ms + rt.avg_verify_ms,
+                            rt.accept_rate, rt.avg_emitted, rt.avg_draft_k, rt.suffix_pct, rt.avg_uniq_exps,
                             rt.avg_draft_ms, rt.avg_verify_ms,
                             rt.avg_stage_ms, rt.avg_cpu_moe_ms, rt.avg_lm_sync_ms, rt.avg_mtp_ref_ms, t_other);
 

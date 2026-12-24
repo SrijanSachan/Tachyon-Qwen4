@@ -522,6 +522,58 @@ void gpu_qsa_decode_batch_dpos(
     cudaStream_t    stream
 );
 
+// Strike E4.1: Fused HC down (Q8_0 SoA) + SiLU(0..255) (keeps 256..259 raw for post_scatter)
+// and zero-redundant-expf HC up + gated mix.
+void gpu_hc_down_silu_batch(
+    const void*  d_hc_down_weight,
+    ggml_type    wtype,
+    const float* d_hc_norm_4x,       // [batch_n * hc_count * hidden_dim]
+    float*       d_hc_down_out,      // [batch_n * out_dim] (0..255 SiLU'd, 256.. raw)
+    uint32_t     in_dim,             // 8192
+    uint32_t     out_dim,            // 260 or 256
+    uint32_t     batch_n,            // 1..6
+    float        down_scale,
+    cudaStream_t stream
+);
+
+void gpu_hc_up_gated_mix_presilu_batch(
+    const void*  d_hc_up_weight,
+    ggml_type    wtype,
+    const float* d_hc_norm_4x,
+    const float* d_hc_down_silued,   // first 256 floats already SiLU'd
+    float*       d_branch_in_out,
+    uint32_t     hidden_dim,
+    uint32_t     hc_count,
+    uint32_t     down_stride,
+    uint32_t     batch_n,
+    float        mix_scale,
+    cudaStream_t stream
+);
+
+// Strike E4.1: Vectorized uint16_t + float2 32-lane warp-per-row indexed Q6_K matvec (B=1..6)
+void gpu_matvec_q6_K_indexed_rows_vec(
+    const void*    d_weight_q6_K,
+    size_t         row_stride_bytes,
+    const int32_t* d_row_ids,
+    const float*   d_x,
+    float*         d_y,
+    uint32_t       in_dim,
+    uint32_t       n_rows,
+    cudaStream_t   stream
+);
+
+void gpu_q6k_indexed_matvec_batch_vec(
+    const void*    d_weight_q6_K,
+    size_t         row_stride_bytes,
+    const int32_t* d_row_ids,
+    const float*   d_x_batch,
+    float*         d_y_batch,
+    uint32_t       in_dim,
+    uint32_t       n_rows,
+    uint32_t       batch_n,
+    cudaStream_t   stream
+);
+
 // Strike #2: Reference Q8_0 / Q6_K launchers for startup self-tests
 void gpu_selftest_q8_0_ref_batch(
     const void* d_weight, const float* d_x, float* d_y,

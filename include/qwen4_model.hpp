@@ -151,6 +151,19 @@ struct SpecStepResult {
     double               ingest_ms           = 0.0;
     double               sample_ms           = 0.0;
     double               ple_ms              = 0.0;
+    double               gpu_l0_23_ms        = 0.0;
+    double               gpu_l24_39_ms       = 0.0;
+    double               draft_blk_ms        = 0.0;
+    double               draft_lm_ms         = 0.0;
+    double               draft_sel_ms        = 0.0;
+    double               ple_async_q         = 0.0;
+    double               ple_async_sync      = 0.0;
+    double               ple_async_pend      = 0.0;
+    double               ple_fallback_misses = 0.0;
+    double               ple_submit_ms       = 0.0;
+    double               ple_wait_ms         = 0.0;
+    double               misc_flt_ms         = 0.0;
+    double               misc_gl_ms          = 0.0;
     double               total_ms            = 0.0;
 };
 
@@ -241,6 +254,7 @@ public:
     void     self_test_strike2_kernels();
     float    self_test_deltanet_replay_rollback();
     float    self_test_gpu_topk_sparse_verify();
+    float    self_test_fused_hc_kernel();
 
 private:
     struct LayerWeights {
@@ -377,7 +391,9 @@ private:
         double*        out_cpu_p2_ms     = nullptr,
         uint32_t*      out_hot_l0_23     = nullptr,
         uint32_t*      out_hot_l24_39    = nullptr,
-        double*        out_ple_ms        = nullptr
+        double*        out_ple_ms        = nullptr,
+        double*        out_gpu_l0_23_ms  = nullptr,
+        double*        out_gpu_l24_39_ms = nullptr
     );
 
     void restore_snapshot(uint32_t snap_idx);
@@ -388,6 +404,10 @@ private:
     NgramPrefetcher    ngram_prefetcher_;
     cudaStream_t       stream_            = nullptr;
     cudaEvent_t        batch_stage_event_ = nullptr;
+    cudaStream_t       snap_stream_       = nullptr;
+    cudaEvent_t        snap_start_event_  = nullptr;
+    cudaEvent_t        snap_done_event_   = nullptr;
+    size_t             dn_layer0_bytes_   = 0u;
 
     uint32_t                 ple_layer_idx_  = 1;
     int32_t                  ple_eos_id_     = 248044;
