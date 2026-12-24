@@ -38,8 +38,7 @@ else()
     FetchContent_Declare(
         ggml
         GIT_REPOSITORY https://github.com/ggml-org/ggml.git
-        GIT_TAG        master
-        GIT_SHALLOW    TRUE
+        GIT_TAG        1b7fc2e968acd728a254926a97e673ce375e0942
     )
     FetchContent_MakeAvailable(ggml)
 endif()
