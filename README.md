@@ -187,4 +187,4 @@ Several architectural ideas and optimization insights were informed by studying 
 
 ## License
 
-MIT
+Apache 2.0
