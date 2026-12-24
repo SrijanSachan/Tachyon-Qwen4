@@ -13,6 +13,7 @@
 
 #include "cpu_pool.hpp"
 #include "dflash2_drafter.hpp"
+#include "gpu_ops.hpp"
 #include "moe_dispatcher.hpp"
 #include "ngram_prefetch.hpp"
 #include "suffix_matcher.hpp"
@@ -138,6 +139,7 @@ struct SpecStepResult {
     uint32_t             accepted_drafts     = 0;
     uint32_t             drafted_count       = 0;
     bool                 used_suffix         = false;
+    bool                 tree_b2_hit         = false;
     uint32_t             unique_experts_sum  = 0;
     uint32_t             hot_experts_sum     = 0;
     uint32_t             hot_l0_23_sum       = 0;
@@ -242,6 +244,8 @@ public:
     [[nodiscard]] uint32_t pool_spin_us() const noexcept { return moe_.pool_spin_us(); }
     void set_turbo_tail_skip(bool enable) noexcept { moe_.set_turbo_tail_skip(enable); }
     [[nodiscard]] bool turbo_tail_skip() const noexcept { return moe_.turbo_tail_skip(); }
+    void set_tree_spec_enabled(bool enable) noexcept { tree_spec_enabled_ = enable; }
+    [[nodiscard]] bool tree_spec_enabled() const noexcept { return tree_spec_enabled_; }
 
     // Strike #1 / E3.5: Static all-40-layer VRAM Hot-Expert Cache (blk.0..23 IQ3_S + blk.24..39 IQ4_XS)
     static constexpr uint32_t kHotLayerLimit  = 40u;
@@ -262,6 +266,12 @@ public:
     float    self_test_gpu_topk_sparse_verify();
     float    self_test_fused_hc_kernel();
     float    self_test_k8v4_qsa();
+    struct TreeSelfTestResult {
+        float logit_err = -1.0f;
+        float next_err  = -1.0f;
+        float dist_err  = -1.0f;
+    };
+    TreeSelfTestResult self_test_two_branch_tree();
 
 private:
     struct LayerWeights {
@@ -401,11 +411,13 @@ private:
         double*        out_ple_ms        = nullptr,
         double*        out_gpu_l0_23_ms  = nullptr,
         double*        out_gpu_l24_39_ms = nullptr,
-        double*        out_flt_ms        = nullptr,
-        double*        out_gl_ms         = nullptr
+        double*               out_flt_ms        = nullptr,
+        double*               out_gl_ms         = nullptr,
+        const VerifyTreeMeta* tree_meta         = nullptr
     );
 
     void restore_snapshot(uint32_t snap_idx);
+    void restore_snapshot_tree_branch_b(uint32_t branch_b_idx, uint32_t start_pos);
 
     ModelConfig        cfg_;
     MoEDispatcher      moe_;
@@ -464,6 +476,8 @@ private:
     float*   d_ple_gated_     = nullptr;
     float*   d_ple_conv_in_   = nullptr;
     float*   d_ple_conv_ring_ = nullptr;
+    float*   d_ple_ring_tmp_  = nullptr;
+    std::array<int32_t, 3> tree_b_token_hist_{248044, 248044, 248044};
 
     float*   d_streams_4x_    = nullptr;
     float*   d_hc_norm_       = nullptr;
@@ -548,6 +562,10 @@ private:
     // Strike E3.5: Contiguous single-slab DeltaNet live state + 1-slot pre-step backup
     float*              d_dn_state_slab_     = nullptr;
     float*              d_pre_dn_state_slab_ = nullptr;
+    float*              d_dn_node0_conv_     = nullptr;
+    float*              d_dn_node0_ssm_      = nullptr;
+    VerifyTreeMeta*     d_tree_meta_         = nullptr;
+    bool                tree_spec_enabled_   = true;
     size_t              dn_state_slab_bytes_ = 0u;
     std::vector<float*> d_dn_replay_qkv_in_;
     std::vector<float*> d_dn_replay_ba_;

@@ -1066,15 +1066,18 @@ __global__ void qsa_prep_qk_cache_dpos_kernel(
     half*           __restrict__ k_cache,
     half*           __restrict__ v_cache,
     float*          __restrict__ q_out_batch,
-    const uint32_t* __restrict__ d_start_pos,
+    const uint32_t*       __restrict__ d_start_pos,
     uint32_t max_seq,
     uint32_t rope_dim,
     float rope_freq_base,
     float eps,
-    bool rope_interleaved
+    bool rope_interleaved,
+    const VerifyTreeMeta* __restrict__ d_tree_meta = nullptr
 ) {
-    const uint32_t t   = blockIdx.y;
-    const uint32_t pos = d_start_pos[0] + t;
+    const uint32_t t        = blockIdx.y;
+    const uint32_t base_p   = d_start_pos[0];
+    const uint32_t pos      = base_p + t;
+    const uint32_t rope_pos = base_p + (d_tree_meta ? static_cast<uint32_t>(d_tree_meta->depth[t]) : t);
     if (pos >= max_seq) return;
 
     const uint32_t b = blockIdx.x;
@@ -1111,7 +1114,7 @@ __global__ void qsa_prep_qk_cache_dpos_kernel(
         if (rope_interleaved) {
             const uint32_t pair = i >> 1;
             const float    freq = 1.0f / powf(rope_freq_base, static_cast<float>(2 * pair) / static_cast<float>(rope_dim));
-            const float    ang  = static_cast<float>(pos) * freq;
+            const float    ang  = static_cast<float>(rope_pos) * freq;
             const float    c    = cosf(ang);
             const float    s    = sinf(ang);
             const float    x0   = s_vec[pair * 2];
@@ -1121,7 +1124,7 @@ __global__ void qsa_prep_qk_cache_dpos_kernel(
             const uint32_t half_r = rope_dim / 2u;
             const uint32_t pair   = (i < half_r) ? i : (i - half_r);
             const float    freq   = 1.0f / powf(rope_freq_base, static_cast<float>(2 * pair) / static_cast<float>(rope_dim));
-            const float    ang    = static_cast<float>(pos) * freq;
+            const float    ang    = static_cast<float>(rope_pos) * freq;
             const float    c      = cosf(ang);
             const float    s      = sinf(ang);
             val = (i < half_r) ? (s_vec[i] * c - s_vec[i + half_r] * s)
@@ -1139,18 +1142,22 @@ __global__ void qsa_prep_qk_cache_dpos_kernel(
 }
 
 __global__ void qsa_attend_gated_dpos_kernel(
-    const float*    __restrict__ q_batch,
-    const float*    __restrict__ q_and_gate_batch,
-    const half*     __restrict__ k_cache,
-    const half*     __restrict__ v_cache,
-    float*          __restrict__ out_batch,
-    const uint32_t* __restrict__ d_start_pos,
+    const float*          __restrict__ q_batch,
+    const float*          __restrict__ q_and_gate_batch,
+    const half*           __restrict__ k_cache,
+    const half*           __restrict__ v_cache,
+    float*                __restrict__ out_batch,
+    const uint32_t*       __restrict__ d_start_pos,
     uint32_t max_seq,
-    bool kv_mod
+    bool kv_mod,
+    const VerifyTreeMeta* __restrict__ d_tree_meta = nullptr
 ) {
     const uint32_t t       = blockIdx.y;
-    const uint32_t pos     = d_start_pos[0] + t;
-    const uint32_t seq_len = (pos + 1u <= max_seq) ? (pos + 1u) : max_seq;
+    const uint32_t base_p  = d_start_pos[0];
+    const bool     is_tree = (d_tree_meta && d_tree_meta->branch_b_idx > 0);
+    const uint32_t max_t   = is_tree ? static_cast<uint32_t>(d_tree_meta->branch_b_idx + 1) : (t + 1u);
+    const uint32_t seq_len = (base_p + max_t <= max_seq) ? (base_p + max_t) : max_seq;
+    const uint8_t  amask   = is_tree ? d_tree_meta->ancestor_mask[t] : static_cast<uint8_t>((1u << (t + 1u)) - 1u);
     const uint32_t h       = blockIdx.x;
     const uint32_t i       = threadIdx.x;
     const uint32_t kv      = kv_mod ? (h & 1u) : (h >> 3);
@@ -1170,6 +1177,7 @@ __global__ void qsa_attend_gated_dpos_kernel(
     float o_acc = 0.0f;
 
     for (uint32_t s = 0; s < seq_len; ++s) {
+        if (s >= base_p && (((amask >> (s - base_p)) & 1u) == 0u)) continue;
         const size_t slot = (static_cast<size_t>(s) * 2u + kv) * 256u + i;
         const float  k_i  = __half2float(k_cache[slot]);
         const float  v_i  = __half2float(v_cache[slot]);
@@ -2745,36 +2753,37 @@ void gpu_fused_gate_up_swiglu_batch(
 }
 
 void gpu_qsa_decode_batch_dpos(
-    const float*    d_q_and_gate_batch,
-    const float*    d_k_batch,
-    const float*    d_v_batch,
-    const float*    d_q_norm_256,
-    const float*    d_k_norm_256,
-    half*           d_k_cache,
-    half*           d_v_cache,
-    float*          d_q_tmp_4096,
-    float*          d_out_batch,
-    const uint32_t* d_start_pos,
-    uint32_t        batch_n,
-    uint32_t        max_seq,
-    uint32_t        rope_dim,
-    float           rope_freq_base,
-    float           eps,
-    bool            rope_interleaved,
-    bool            kv_mod,
-    cudaStream_t    stream
+    const float*          d_q_and_gate_batch,
+    const float*          d_k_batch,
+    const float*          d_v_batch,
+    const float*          d_q_norm_256,
+    const float*          d_k_norm_256,
+    half*                 d_k_cache,
+    half*                 d_v_cache,
+    float*                d_q_tmp_4096,
+    float*                d_out_batch,
+    const uint32_t*       d_start_pos,
+    uint32_t              batch_n,
+    uint32_t              max_seq,
+    uint32_t              rope_dim,
+    float                 rope_freq_base,
+    float                 eps,
+    bool                  rope_interleaved,
+    bool                  kv_mod,
+    cudaStream_t          stream,
+    const VerifyTreeMeta* d_tree_meta
 ) {
     if (batch_n == 0u) return;
     dim3 g_prep(18u, batch_n);
     qsa_prep_qk_cache_dpos_kernel<<<g_prep, 256u, 0, stream>>>(
         d_q_and_gate_batch, d_k_batch, d_v_batch, d_q_norm_256, d_k_norm_256,
         d_k_cache, d_v_cache, d_q_tmp_4096, d_start_pos, max_seq,
-        rope_dim, rope_freq_base, eps, rope_interleaved
+        rope_dim, rope_freq_base, eps, rope_interleaved, d_tree_meta
     );
     dim3 g_att(16u, batch_n);
     qsa_attend_gated_dpos_kernel<<<g_att, 256u, 0, stream>>>(
         d_q_tmp_4096, d_q_and_gate_batch, d_k_cache, d_v_cache,
-        d_out_batch, d_start_pos, max_seq, kv_mod
+        d_out_batch, d_start_pos, max_seq, kv_mod, d_tree_meta
     );
 }
 
@@ -3308,15 +3317,18 @@ __global__ void qsa_prep_qk_cache_dpos_k8v4_kernel(
     uint8_t*        __restrict__ v4_q,
     half*           __restrict__ v4_s,
     float*          __restrict__ q_out_batch,
-    const uint32_t* __restrict__ d_start_pos,
+    const uint32_t*       __restrict__ d_start_pos,
     uint32_t max_seq,
     uint32_t rope_dim,
     float rope_freq_base,
     float eps,
-    bool rope_interleaved
+    bool rope_interleaved,
+    const VerifyTreeMeta* __restrict__ d_tree_meta = nullptr
 ) {
-    const uint32_t t   = blockIdx.y;
-    const uint32_t pos = d_start_pos[0] + t;
+    const uint32_t t        = blockIdx.y;
+    const uint32_t base_p   = d_start_pos[0];
+    const uint32_t pos      = base_p + t;
+    const uint32_t rope_pos = base_p + (d_tree_meta ? static_cast<uint32_t>(d_tree_meta->depth[t]) : t);
     if (pos >= max_seq) return;
 
     const uint32_t b = blockIdx.x;
@@ -3353,7 +3365,7 @@ __global__ void qsa_prep_qk_cache_dpos_k8v4_kernel(
         if (rope_interleaved) {
             const uint32_t pair = i >> 1;
             const float    freq = 1.0f / powf(rope_freq_base, static_cast<float>(2u * pair) / static_cast<float>(rope_dim));
-            const float    ang  = static_cast<float>(pos) * freq;
+            const float    ang  = static_cast<float>(rope_pos) * freq;
             const float    c    = cosf(ang);
             const float    s    = sinf(ang);
             const float    x0   = s_vec[pair * 2u];
@@ -3363,7 +3375,7 @@ __global__ void qsa_prep_qk_cache_dpos_k8v4_kernel(
             const uint32_t half_r = rope_dim >> 1;
             const uint32_t pair   = (i < half_r) ? i : (i - half_r);
             const float    freq   = 1.0f / powf(rope_freq_base, static_cast<float>(2u * pair) / static_cast<float>(rope_dim));
-            const float    ang    = static_cast<float>(pos) * freq;
+            const float    ang    = static_cast<float>(rope_pos) * freq;
             const float    c      = cosf(ang);
             const float    s      = sinf(ang);
             val = (i < half_r) ? (s_vec[i] * c - s_vec[i + half_r] * s)
@@ -3405,20 +3417,24 @@ __global__ void qsa_prep_qk_cache_dpos_k8v4_kernel(
 }
 
 __global__ void qsa_attend_gated_dpos_k8v4_kernel(
-    const float*    __restrict__ q_batch,
-    const float*    __restrict__ q_and_gate_batch,
-    const int8_t*   __restrict__ k8_q,
-    const half*     __restrict__ k8_s,
-    const uint8_t*  __restrict__ v4_q,
-    const half*     __restrict__ v4_s,
-    float*          __restrict__ out_batch,
-    const uint32_t* __restrict__ d_start_pos,
+    const float*          __restrict__ q_batch,
+    const float*          __restrict__ q_and_gate_batch,
+    const int8_t*         __restrict__ k8_q,
+    const half*           __restrict__ k8_s,
+    const uint8_t*        __restrict__ v4_q,
+    const half*           __restrict__ v4_s,
+    float*                __restrict__ out_batch,
+    const uint32_t*       __restrict__ d_start_pos,
     uint32_t max_seq,
-    bool kv_mod
+    bool kv_mod,
+    const VerifyTreeMeta* __restrict__ d_tree_meta = nullptr
 ) {
     const uint32_t t       = blockIdx.y;
-    const uint32_t pos     = d_start_pos[0] + t;
-    const uint32_t seq_len = (pos + 1u <= max_seq) ? (pos + 1u) : max_seq;
+    const uint32_t base_p  = d_start_pos[0];
+    const bool     is_tree = (d_tree_meta && d_tree_meta->branch_b_idx > 0);
+    const uint32_t max_t   = is_tree ? static_cast<uint32_t>(d_tree_meta->branch_b_idx + 1) : (t + 1u);
+    const uint32_t seq_len = (base_p + max_t <= max_seq) ? (base_p + max_t) : max_seq;
+    const uint8_t  amask   = is_tree ? d_tree_meta->ancestor_mask[t] : static_cast<uint8_t>((1u << (t + 1u)) - 1u);
     const uint32_t h       = blockIdx.x;
     const uint32_t i       = threadIdx.x;
     const uint32_t blk     = i >> 5;
@@ -3440,6 +3456,7 @@ __global__ void qsa_attend_gated_dpos_k8v4_kernel(
     float o_acc = 0.0f;
 
     for (uint32_t s = 0u; s < seq_len; ++s) {
+        if (s >= base_p && (((amask >> (s - base_p)) & 1u) == 0u)) continue;
         const size_t  slot_h = static_cast<size_t>(s) * 2u + kv;
         const float   ks     = __half2float(__ldg(k8_s + slot_h * 8u + blk));
         const float   k_i    = static_cast<float>(__ldg(k8_q + slot_h * 256u + i)) * ks;
@@ -3492,38 +3509,345 @@ void gpu_qsa_decode_step_k8v4(
 }
 
 void gpu_qsa_decode_batch_dpos_k8v4(
-    const float*    d_q_and_gate_batch,
-    const float*    d_k_batch,
-    const float*    d_v_batch,
-    const float*    d_q_norm_256,
-    const float*    d_k_norm_256,
-    int8_t*         d_k8_q,
-    half*           d_k8_s,
-    uint8_t*        d_v4_q,
-    half*           d_v4_s,
-    float*          d_q_tmp_4096,
-    float*          d_out_batch,
-    const uint32_t* d_start_pos,
-    uint32_t        batch_n,
-    uint32_t        max_seq,
-    uint32_t        rope_dim,
-    float           rope_freq_base,
-    float           eps,
-    bool            rope_interleaved,
-    bool            kv_mod,
-    cudaStream_t    stream
+    const float*          d_q_and_gate_batch,
+    const float*          d_k_batch,
+    const float*          d_v_batch,
+    const float*          d_q_norm_256,
+    const float*          d_k_norm_256,
+    int8_t*               d_k8_q,
+    half*                 d_k8_s,
+    uint8_t*              d_v4_q,
+    half*                 d_v4_s,
+    float*                d_q_tmp_4096,
+    float*                d_out_batch,
+    const uint32_t*       d_start_pos,
+    uint32_t              batch_n,
+    uint32_t              max_seq,
+    uint32_t              rope_dim,
+    float                 rope_freq_base,
+    float                 eps,
+    bool                  rope_interleaved,
+    bool                  kv_mod,
+    cudaStream_t          stream,
+    const VerifyTreeMeta* d_tree_meta
 ) {
     if (batch_n == 0u) return;
     dim3 g_prep(18u, batch_n);
     qsa_prep_qk_cache_dpos_k8v4_kernel<<<g_prep, 256u, 0, stream>>>(
         d_q_and_gate_batch, d_k_batch, d_v_batch, d_q_norm_256, d_k_norm_256,
         d_k8_q, d_k8_s, d_v4_q, d_v4_s, d_q_tmp_4096, d_start_pos, max_seq,
-        rope_dim, rope_freq_base, eps, rope_interleaved
+        rope_dim, rope_freq_base, eps, rope_interleaved, d_tree_meta
     );
     dim3 g_att(16u, batch_n);
     qsa_attend_gated_dpos_k8v4_kernel<<<g_att, 256u, 0, stream>>>(
         d_q_tmp_4096, d_q_and_gate_batch, d_k8_q, d_k8_s, d_v4_q, d_v4_s,
-        d_out_batch, d_start_pos, max_seq, kv_mod
+        d_out_batch, d_start_pos, max_seq, kv_mod, d_tree_meta
+    );
+}
+
+// Strike E4.3: Copy 1 KV slot (src_pos -> dst_pos) across 2 KV heads
+__global__ void qsa_copy_kv_slot_fp16_kernel(
+    half* __restrict__ k_cache, half* __restrict__ v_cache,
+    uint32_t src_pos, uint32_t dst_pos
+) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 512u) return;
+    k_cache[static_cast<size_t>(dst_pos) * 512u + i] = k_cache[static_cast<size_t>(src_pos) * 512u + i];
+    v_cache[static_cast<size_t>(dst_pos) * 512u + i] = v_cache[static_cast<size_t>(src_pos) * 512u + i];
+}
+
+__global__ void qsa_copy_kv_slot_k8v4_kernel(
+    int8_t* __restrict__ k8_q, half* __restrict__ k8_s,
+    uint8_t* __restrict__ v4_q, half* __restrict__ v4_s,
+    uint32_t src_pos, uint32_t dst_pos
+) {
+    const uint32_t i = threadIdx.x;
+    if (i < 512u) {
+        k8_q[static_cast<size_t>(dst_pos) * 512u + i] = k8_q[static_cast<size_t>(src_pos) * 512u + i];
+    }
+    if (i < 256u) {
+        v4_q[static_cast<size_t>(dst_pos) * 256u + i] = v4_q[static_cast<size_t>(src_pos) * 256u + i];
+    }
+    if (i < 16u) {
+        k8_s[static_cast<size_t>(dst_pos) * 16u + i] = k8_s[static_cast<size_t>(src_pos) * 16u + i];
+        v4_s[static_cast<size_t>(dst_pos) * 16u + i] = v4_s[static_cast<size_t>(src_pos) * 16u + i];
+    }
+}
+
+void gpu_qsa_copy_kv_slot_fp16(
+    half* d_k_cache, half* d_v_cache,
+    uint32_t src_pos, uint32_t dst_pos, cudaStream_t stream
+) {
+    qsa_copy_kv_slot_fp16_kernel<<<2u, 256u, 0, stream>>>(d_k_cache, d_v_cache, src_pos, dst_pos);
+}
+
+void gpu_qsa_copy_kv_slot_k8v4(
+    int8_t* d_k8_q, half* d_k8_s, uint8_t* d_v4_q, half* d_v4_s,
+    uint32_t src_pos, uint32_t dst_pos, cudaStream_t stream
+) {
+    qsa_copy_kv_slot_k8v4_kernel<<<1u, 512u, 0, stream>>>(d_k8_q, d_k8_s, d_v4_q, d_v4_s, src_pos, dst_pos);
+}
+
+// Strike E4.3: Tree-aware DeltaNet Conv1D + Recurrence (1 launch each, 0 extra overhead when branch_b_idx==0)
+__global__ void deltanet_conv_tree_batch_kernel(
+    const float*          __restrict__ qkv_gate_batch,
+    const float*          __restrict__ conv_w,
+    float*                __restrict__ conv_state,
+    float*                __restrict__ node0_conv_scratch,
+    float*                __restrict__ qkv_conv_out_batch,
+    uint32_t batch_n,
+    bool rev_conv,
+    const VerifyTreeMeta* __restrict__ d_tree_meta
+) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= 8192u) return;
+
+    const int b_idx = d_tree_meta ? d_tree_meta->branch_b_idx : 0;
+    const float w0 = rev_conv ? conv_w[c * 4u + 3u] : conv_w[c * 4u + 0u];
+    const float w1 = rev_conv ? conv_w[c * 4u + 2u] : conv_w[c * 4u + 1u];
+    const float w2 = rev_conv ? conv_w[c * 4u + 1u] : conv_w[c * 4u + 2u];
+    const float w3 = rev_conv ? conv_w[c * 4u + 0u] : conv_w[c * 4u + 3u];
+
+    float st0 = conv_state[1u * 8192u + c];
+    float st1 = conv_state[2u * 8192u + c];
+    float st2 = conv_state[3u * 8192u + c];
+
+    float n0_0 = 0.0f, n0_1 = 0.0f, n0_2 = 0.0f;
+
+    for (uint32_t t = 0u; t < batch_n; ++t) {
+        const float s3 = qkv_gate_batch[static_cast<size_t>(t) * 12288u + c];
+        if (b_idx > 0 && static_cast<int>(t) == b_idx) {
+            const float acc = n0_0 * w0 + n0_1 * w1 + n0_2 * w2 + s3 * w3;
+            qkv_conv_out_batch[static_cast<size_t>(t) * 8192u + c] = acc / (1.0f + expf(-acc));
+            // Do NOT overwrite live conv_state for Branch B leaf
+        } else {
+            const float acc = st0 * w0 + st1 * w1 + st2 * w2 + s3 * w3;
+            qkv_conv_out_batch[static_cast<size_t>(t) * 8192u + c] = acc / (1.0f + expf(-acc));
+            const float next0 = st1;
+            const float next1 = st2;
+            const float next2 = s3;
+            st0 = next0;
+            st1 = next1;
+            st2 = next2;
+            if (b_idx > 0 && t == 0u) {
+                n0_0 = st0;
+                n0_1 = st1;
+                n0_2 = st2;
+                if (node0_conv_scratch) {
+                    node0_conv_scratch[1u * 8192u + c] = n0_0;
+                    node0_conv_scratch[2u * 8192u + c] = n0_1;
+                    node0_conv_scratch[3u * 8192u + c] = n0_2;
+                }
+            }
+        }
+    }
+
+    conv_state[0u * 8192u + c] = 0.0f;
+    conv_state[1u * 8192u + c] = st0;
+    conv_state[2u * 8192u + c] = st1;
+    conv_state[3u * 8192u + c] = st2;
+}
+
+__global__ void deltanet_recurrence_tree_kernel(
+    const float*          __restrict__ qkv_conv_batch,
+    const float*          __restrict__ qkv_gate_batch,
+    const float*          __restrict__ beta_alpha_batch,
+    const float*          __restrict__ ssm_a_32,
+    const float*          __restrict__ ssm_dt_bias_32,
+    const float*          __restrict__ ssm_norm_128,
+    float*                __restrict__ ssm_state,
+    float*                __restrict__ node0_ssm_scratch,
+    float*                __restrict__ out_batch,
+    uint32_t batch_n,
+    float eps,
+    bool tiled_qk,
+    bool use_sigmoid_gate,
+    bool swap_ba,
+    const VerifyTreeMeta* __restrict__ d_tree_meta
+) {
+    const uint32_t h        = blockIdx.x;
+    const uint32_t j        = threadIdx.x & 127u;
+    const uint32_t c        = threadIdx.x >> 7;
+    const uint32_t row_base = c * 64u;
+    if (h >= 32u) return;
+
+    const int      b_idx = d_tree_meta ? d_tree_meta->branch_b_idx : 0;
+    const uint32_t g     = tiled_qk ? (h & 15u) : (h >> 1);
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_out[128];
+    __shared__ float s_half[128];
+    __shared__ float s_delta[128];
+    __shared__ float s_red_q[4];
+    __shared__ float s_red_k[4];
+
+    float* S_h  = ssm_state + static_cast<size_t>(h) * (128u * 128u);
+    float* N0_h = node0_ssm_scratch ? (node0_ssm_scratch + static_cast<size_t>(h) * (128u * 128u)) : nullptr;
+
+    float s_reg[64];
+    #pragma unroll
+    for (uint32_t r = 0; r < 64u; ++r) {
+        s_reg[r] = S_h[(row_base + r) * 128u + j];
+    }
+
+    const float ssm_a_h   = ssm_a_32[h];
+    const float dt_bias_h = ssm_dt_bias_32[h];
+    const float norm_j    = ssm_norm_128[j];
+
+    auto run_step = [&](uint32_t t) {
+        const float* qkv_t = qkv_conv_batch   + static_cast<size_t>(t) * 8192u;
+        const float* q_ptr = qkv_t            + g * 128u;
+        const float* k_ptr = qkv_t            + 2048u + g * 128u;
+        const float* v_ptr = qkv_t            + 4096u + h * 128u;
+        const float* z_ptr = qkv_gate_batch   + static_cast<size_t>(t) * 12288u + 8192u + h * 128u;
+        const float* ba_t  = beta_alpha_batch + static_cast<size_t>(t) * 64u;
+        float*       out_t = out_batch        + static_cast<size_t>(t) * 4096u;
+
+        float qv = 0.0f, kv = 0.0f;
+        if (c == 0u) {
+            qv = q_ptr[j];
+            kv = k_ptr[j];
+            const float q_sq = warp_reduce_sum(qv * qv);
+            const float k_sq = warp_reduce_sum(kv * kv);
+            if ((j & 31u) == 0u) {
+                s_red_q[j >> 5] = q_sq;
+                s_red_k[j >> 5] = k_sq;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            s_red_q[0] = rsqrtf(s_red_q[0] + s_red_q[1] + s_red_q[2] + s_red_q[3] + eps);
+            s_red_k[0] = rsqrtf(s_red_k[0] + s_red_k[1] + s_red_k[2] + s_red_k[3] + eps);
+        }
+        __syncthreads();
+        if (c == 0u) {
+            s_q[j] = qv * s_red_q[0] * (1.0f / sqrtf(128.0f));
+            s_k[j] = kv * s_red_k[0];
+        }
+        __syncthreads();
+
+        const float b_raw      = swap_ba ? ba_t[32u + h] : ba_t[h];
+        const float a_raw      = swap_ba ? ba_t[h]       : ba_t[32u + h];
+        const float beta       = 1.0f / (1.0f + expf(-b_raw));
+        const float alpha      = a_raw + dt_bias_h;
+        const float softplus_a = (alpha > 20.0f) ? alpha : log1pf(expf(alpha));
+        const float decay      = expf(ssm_a_h * softplus_a);
+
+        float pred_part = 0.0f;
+        #pragma unroll
+        for (uint32_t r = 0; r < 64u; ++r) {
+            const float s_ij = s_reg[r] * decay;
+            s_reg[r]  = s_ij;
+            pred_part = fmaf(s_ij, s_k[row_base + r], pred_part);
+        }
+        if (c == 1u) s_half[j] = pred_part;
+        __syncthreads();
+        if (c == 0u) {
+            s_delta[j] = beta * (v_ptr[j] - (pred_part + s_half[j]));
+        }
+        __syncthreads();
+        const float delta = s_delta[j];
+
+        float y_part = 0.0f;
+        #pragma unroll
+        for (uint32_t r = 0; r < 64u; ++r) {
+            const float s_new = fmaf(s_k[row_base + r], delta, s_reg[r]);
+            s_reg[r] = s_new;
+            y_part   = fmaf(s_new, s_q[row_base + r], y_part);
+        }
+        if (c == 1u) s_half[j] = y_part;
+        __syncthreads();
+
+        if (c == 0u) {
+            const float y_j  = y_part + s_half[j];
+            s_out[j]         = y_j;
+            const float y_sq = warp_reduce_sum(y_j * y_j);
+            if ((j & 31u) == 0u) s_red_q[j >> 5] = y_sq;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            s_red_q[0] = rsqrtf((s_red_q[0] + s_red_q[1] + s_red_q[2] + s_red_q[3]) / 128.0f + eps);
+        }
+        __syncthreads();
+        if (c == 0u) {
+            const float zv   = z_ptr[j];
+            const float gate = use_sigmoid_gate ? (1.0f / (1.0f + expf(-zv))) : (zv / (1.0f + expf(-zv)));
+            out_t[h * 128u + j] = (s_out[j] * s_red_q[0] * norm_j) * gate;
+        }
+        __syncthreads();
+    };
+
+    // Main Branch A path (0..branch_b_idx-1 when tree, or 0..batch_n-1 when linear)
+    const uint32_t main_len = (b_idx > 0 && static_cast<uint32_t>(b_idx) < batch_n)
+                                  ? static_cast<uint32_t>(b_idx)
+                                  : batch_n;
+    for (uint32_t t = 0u; t < main_len; ++t) {
+        run_step(t);
+        if (t == 0u && b_idx > 0 && N0_h) {
+            #pragma unroll
+            for (uint32_t r = 0; r < 64u; ++r) {
+                N0_h[(row_base + r) * 128u + j] = s_reg[r];
+            }
+        }
+    }
+
+    // Store live Branch A end state
+    #pragma unroll
+    for (uint32_t r = 0; r < 64u; ++r) {
+        S_h[(row_base + r) * 128u + j] = s_reg[r];
+    }
+
+    // Optional Branch B leaf (reads post-node-0 state, does NOT overwrite live S_h)
+    if (b_idx > 0 && static_cast<uint32_t>(b_idx) < batch_n && N0_h) {
+        #pragma unroll
+        for (uint32_t r = 0; r < 64u; ++r) {
+            s_reg[r] = N0_h[(row_base + r) * 128u + j];
+        }
+        run_step(static_cast<uint32_t>(b_idx));
+    }
+}
+
+void gpu_deltanet_conv_tree_batch(
+    const float*          d_qkv_gate_batch,
+    const float*          d_conv_weight,
+    float*                d_conv_state,
+    float*                d_node0_conv_scratch,
+    float*                d_qkv_conv_out_batch,
+    uint32_t              batch_n,
+    bool                  rev_conv,
+    const VerifyTreeMeta* d_tree_meta,
+    cudaStream_t          stream
+) {
+    deltanet_conv_tree_batch_kernel<<<8192u / 256u, 256u, 0, stream>>>(
+        d_qkv_gate_batch, d_conv_weight, d_conv_state, d_node0_conv_scratch,
+        d_qkv_conv_out_batch, batch_n, rev_conv, d_tree_meta
+    );
+}
+
+void gpu_deltanet_recurrence_tree_batch(
+    const float*          d_qkv_conv_batch,
+    const float*          d_qkv_gate_batch,
+    const float*          d_beta_alpha_batch,
+    const float*          d_ssm_a_32,
+    const float*          d_ssm_dt_bias_32,
+    const float*          d_ssm_norm_128,
+    float*                d_ssm_state,
+    float*                d_node0_ssm_scratch,
+    float*                d_out_batch,
+    uint32_t              batch_n,
+    float                 eps,
+    bool                  tiled_qk,
+    bool                  use_sigmoid_gate,
+    bool                  swap_ba,
+    const VerifyTreeMeta* d_tree_meta,
+    cudaStream_t          stream
+) {
+    deltanet_recurrence_tree_kernel<<<32u, 256u, 0, stream>>>(
+        d_qkv_conv_batch, d_qkv_gate_batch, d_beta_alpha_batch,
+        d_ssm_a_32, d_ssm_dt_bias_32, d_ssm_norm_128,
+        d_ssm_state, d_node0_ssm_scratch, d_out_batch,
+        batch_n, eps, tiled_qk, use_sigmoid_gate, swap_ba, d_tree_meta
     );
 }
 

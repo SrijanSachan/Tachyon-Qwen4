@@ -147,6 +147,7 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
         alloc_dev(d_ple_gated_,     hc_dim,      "d_ple_gated");
         alloc_dev(d_ple_conv_in_,   hc_dim,      "d_ple_conv_in");
         alloc_dev(d_ple_conv_ring_, 10 * hc_dim, "d_ple_conv_ring");
+        alloc_dev(d_ple_ring_tmp_,  10 * hc_dim, "d_ple_ring_tmp");
     }
 
     layers_.resize(cfg_.num_layers);
@@ -388,6 +389,9 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
         dn_layer0_bytes_     = (kConvFloats + kSsmFloats) * sizeof(float);
         alloc_dev(d_dn_state_slab_,     total_dn_floats, "d_dn_state_slab");
         alloc_dev(d_pre_dn_state_slab_, total_dn_floats, "d_pre_dn_state_slab");
+        alloc_dev(d_dn_node0_conv_,     kConvFloats,     "d_dn_node0_conv");
+        alloc_dev(d_dn_node0_ssm_,      kSsmFloats,      "d_dn_node0_ssm");
+        alloc_dev(d_tree_meta_,         1u,              "d_tree_meta");
         {
             size_t off = 0u;
             for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
@@ -458,6 +462,9 @@ void Qwen4Model::destroy_cuda_graphs() noexcept {
 Qwen4Model::~Qwen4Model() {
     free_dev(d_dn_state_slab_);
     free_dev(d_pre_dn_state_slab_);
+    free_dev(d_dn_node0_conv_);
+    free_dev(d_dn_node0_ssm_);
+    free_dev(d_tree_meta_);
     dn_state_slab_bytes_ = 0u;
     d_conv_states_.clear();
     d_ssm_states_.clear();
@@ -519,6 +526,7 @@ Qwen4Model::~Qwen4Model() {
     free_dev(d_ple_embd_);     free_dev(d_ple_k_8192_);  free_dev(d_ple_v_2048_);
     free_dev(d_ple_q_norm_);   free_dev(d_ple_k_norm_);  free_dev(d_ple_gated_);
     free_dev(d_ple_conv_in_);  free_dev(d_ple_conv_ring_);
+    free_dev(d_ple_ring_tmp_);
 
     free_dev(d_streams_4x_);   free_dev(d_hc_norm_);     free_dev(d_hc_down_260_);
     free_dev(d_hc_up_4x_);     free_dev(d_branch_in_);   free_dev(d_branch_out_);
@@ -1980,6 +1988,146 @@ float Qwen4Model::self_test_k8v4_qsa() {
     return max_e;
 }
 
+void Qwen4Model::restore_snapshot_tree_branch_b(uint32_t branch_b_idx, uint32_t start_pos) {
+    const auto& af = cfg_.arch;
+    // 1. Restore all 30 DeltaNet conv+SSM states from pre-step slab
+    check_cuda_m(cudaMemcpyAsync(d_dn_state_slab_, d_pre_dn_state_slab_, dn_state_slab_bytes_, cudaMemcpyDeviceToDevice, stream_), "tree restore dn_slab");
+    // 2. Replay exact 2-token sequence [0, branch_b_idx] across all 30 DeltaNet layers
+    for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+        if (!layers_[l].is_qsa) {
+            const LayerWeights& lw = layers_[l];
+            gpu_deltanet_conv_only(
+                d_dn_replay_qkv_in_[l],
+                static_cast<const float*>(lw.ssm_conv1d->data),
+                d_conv_states_[l],
+                d_batch_qkv_conv_,
+                af.gdn_rev_conv, stream_
+            );
+            gpu_deltanet_conv_only(
+                d_dn_replay_qkv_in_[l] + static_cast<size_t>(branch_b_idx) * 8192u,
+                static_cast<const float*>(lw.ssm_conv1d->data),
+                d_conv_states_[l],
+                d_batch_qkv_conv_ + 8192u,
+                af.gdn_rev_conv, stream_
+            );
+            check_cuda_m(cudaMemcpyAsync(d_batch_beta_alpha_, d_dn_replay_ba_[l], 64u * sizeof(float), cudaMemcpyDeviceToDevice, stream_), "tree replay ba0");
+            check_cuda_m(cudaMemcpyAsync(d_batch_beta_alpha_ + 64u, d_dn_replay_ba_[l] + static_cast<size_t>(branch_b_idx) * 64u, 64u * sizeof(float), cudaMemcpyDeviceToDevice, stream_), "tree replay baB");
+            gpu_deltanet_recurrence_batch(
+                d_batch_qkv_conv_, d_dn_replay_qkv_in_[l], d_batch_beta_alpha_,
+                static_cast<const float*>(lw.ssm_a->data),
+                static_cast<const float*>(lw.ssm_dt_bias->data),
+                static_cast<const float*>(lw.ssm_norm->data),
+                d_ssm_states_[l], d_batch_attn_tmp_4096_,
+                nullptr, nullptr, nullptr,
+                2u, cfg_.rms_eps, af.gdn_tiled_qk, af.gdn_sigmoid_gate, af.gdn_swap_ba, stream_
+            );
+        } else {
+            // 3. Copy QSA KV slot start_pos + branch_b_idx -> start_pos + 1
+            if (cfg_.kv_mode == KvCacheMode::K8V4) {
+                gpu_qsa_copy_kv_slot_k8v4(
+                    d_k8_q_[l], d_k8_s_[l], d_v4_q_[l], d_v4_s_[l],
+                    start_pos + branch_b_idx, start_pos + 1u, stream_
+                );
+            } else {
+                gpu_qsa_copy_kv_slot_fp16(
+                    d_k_caches_[l], d_v_caches_[l],
+                    start_pos + branch_b_idx, start_pos + 1u, stream_
+                );
+            }
+        }
+    }
+    // 4. Restore PLE ring to exact post-[t0, b1] state (d_ple_ring_tmp_)
+    if (d_ple_conv_ring_ && d_ple_ring_tmp_) {
+        const size_t hc_dim = static_cast<size_t>(cfg_.hc_count) * cfg_.hidden_dim;
+        check_cuda_m(
+            cudaMemcpyAsync(d_ple_conv_ring_, d_ple_ring_tmp_,
+                            size_t(10) * hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+            "tree restore ple B"
+        );
+        token_hist_ = tree_b_token_hist_;
+    }
+}
+
+Qwen4Model::TreeSelfTestResult Qwen4Model::self_test_two_branch_tree() {
+    if (!d_tree_meta_ || !d_dn_node0_conv_ || !d_dn_node0_ssm_ || layers_.empty()) {
+        return {-1.0f, -1.0f, -1.0f};
+    }
+
+    // (a) Verify Branch B's logits in a 5-token tree [t0, a1, a2, a3, b1] match linear [t0, b1]
+    const int32_t tree_toks[5] = { 100, 200, 300, 400, 500 };
+    const int32_t lin_toks[2]  = { 100, 500 };
+    const int32_t next_tok[1]  = { 600 };
+    const int32_t lin3_toks[3] = { 100, 500, 600 };
+    VerifyTreeMeta tm{};
+    tm.depth[0] = 0; tm.depth[1] = 1; tm.depth[2] = 2; tm.depth[3] = 3; tm.depth[4] = 1; tm.depth[5] = 5;
+    tm.ancestor_mask[0] = 0x01u;
+    tm.ancestor_mask[1] = 0x03u;
+    tm.ancestor_mask[2] = 0x07u;
+    tm.ancestor_mask[3] = 0x0Fu;
+    tm.ancestor_mask[4] = 0x11u; // node 0 | node 4
+    tm.ancestor_mask[5] = 0x3Fu;
+    tm.branch_b_idx     = 4;
+
+    uint32_t du = 0, dt = 0;
+    reset_state();
+    forward_verify_batch(tree_toks, 5u, 0u, true, LogitMode::All, du, dt,
+                         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &tm);
+    std::vector<float> logits_tree_b(cfg_.vocab_size);
+    check_cuda_m(cudaMemcpyAsync(logits_tree_b.data(), d_batch_logits_ + static_cast<size_t>(4) * cfg_.vocab_size,
+                                 cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree D2H b");
+    check_cuda_m(cudaStreamSynchronize(stream_), "sttree sync b");
+
+    // (b) Commit Branch B and forward follow-up token t2 at pos=2
+    restore_snapshot_tree_branch_b(4u, 0u);
+    forward_verify_batch(next_tok, 1u, 2u, false, LogitMode::All, du, dt);
+    std::vector<float> logits_tree_next(cfg_.vocab_size);
+    check_cuda_m(cudaMemcpyAsync(logits_tree_next.data(), d_batch_logits_,
+                                 cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree D2H next");
+    check_cuda_m(cudaStreamSynchronize(stream_), "sttree sync next");
+
+    reset_state();
+    forward_verify_batch(lin_toks, 2u, 0u, true, LogitMode::All, du, dt);
+    std::vector<float> logits_lin_b(cfg_.vocab_size);
+    check_cuda_m(cudaMemcpyAsync(logits_lin_b.data(), d_batch_logits_ + static_cast<size_t>(1) * cfg_.vocab_size,
+                                 cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree D2H lin");
+    check_cuda_m(cudaStreamSynchronize(stream_), "sttree sync lin");
+
+    reset_state();
+    forward_verify_batch(lin3_toks, 3u, 0u, false, LogitMode::All, du, dt);
+    std::vector<float> logits_lin_next(cfg_.vocab_size);
+    check_cuda_m(cudaMemcpyAsync(logits_lin_next.data(), d_batch_logits_ + static_cast<size_t>(2) * cfg_.vocab_size,
+                                 cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree D2H lin3");
+    check_cuda_m(cudaStreamSynchronize(stream_), "sttree sync lin3");
+
+    float max_logit_err = 0.0f;
+    float max_next_err  = 0.0f;
+    for (size_t i = 0; i < cfg_.vocab_size; ++i) {
+        max_logit_err = std::max(max_logit_err, std::fabs(logits_tree_b[i] - logits_lin_b[i]));
+        max_next_err  = std::max(max_next_err,  std::fabs(logits_tree_next[i] - logits_lin_next[i]));
+    }
+    reset_state();
+
+    // (c) Analytical marginal exactness of 2-stage Leviathan tree sampler
+    constexpr int V = 8;
+    const double p[V]  = {0.32, 0.25, 0.16, 0.10, 0.07, 0.05, 0.03, 0.02};
+    const double qA[V] = {0.20, 0.35, 0.15, 0.12, 0.08, 0.05, 0.03, 0.02};
+    double r1_raw[V], Z1 = 0.0;
+    for (int v = 0; v < V; ++v) { r1_raw[v] = std::max(0.0, p[v] - qA[v]); Z1 += r1_raw[v]; }
+    double r1[V], qB[V];
+    double sum_qb = 0.0;
+    for (int v = 0; v < V; ++v) { r1[v] = (Z1 > 0.0) ? (r1_raw[v] / Z1) : 0.0; qB[v] = (v == 1) ? 0.0 : qA[v]; sum_qb += qB[v]; }
+    for (int v = 0; v < V; ++v) qB[v] /= sum_qb;
+    double r2_raw[V], Z2 = 0.0;
+    for (int v = 0; v < V; ++v) { r2_raw[v] = std::max(0.0, r1[v] - qB[v]); Z2 += r2_raw[v]; }
+    float max_dist_err = 0.0f;
+    for (int v = 0; v < V; ++v) {
+        const double r2   = (Z2 > 0.0) ? (r2_raw[v] / Z2) : 0.0;
+        const double emit = std::min(p[v], qA[v]) + Z1 * (std::min(r1[v], qB[v]) + Z2 * r2);
+        max_dist_err = std::max(max_dist_err, static_cast<float>(std::fabs(emit - p[v])));
+    }
+    return {max_logit_err, max_next_err, max_dist_err};
+}
+
 void Qwen4Model::forward_verify_batch(
     const int32_t* tokens,
     uint32_t       n_tokens,
@@ -2000,8 +2148,9 @@ void Qwen4Model::forward_verify_batch(
     double*        out_ple_ms,
     double*        out_gpu_l0_23_ms,
     double*        out_gpu_l24_39_ms,
-    double*        out_flt_ms,
-    double*        out_gl_ms
+    double*               out_flt_ms,
+    double*               out_gl_ms,
+    const VerifyTreeMeta* tree_meta
 ) {
     const uint32_t H       = cfg_.hidden_dim;
     const uint32_t F       = cfg_.ffn_dim;
@@ -2048,6 +2197,22 @@ void Qwen4Model::forward_verify_batch(
         moe_.hot_cache().decay_frequencies();
     }
 
+    // Strike E4.3: Upload invariant 16-byte device tree descriptor before graph launch
+    const bool is_tree = (tree_meta && tree_meta->branch_b_idx > 0 && static_cast<uint32_t>(tree_meta->branch_b_idx) < n_tokens);
+    VerifyTreeMeta eff_tree{};
+    if (is_tree) {
+        eff_tree = *tree_meta;
+    } else {
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            eff_tree.depth[i]         = static_cast<uint8_t>(i);
+            eff_tree.ancestor_mask[i] = static_cast<uint8_t>((1u << (i + 1u)) - 1u);
+        }
+        eff_tree.branch_b_idx = 0;
+    }
+    if (d_tree_meta_) {
+        check_cuda_m(cudaMemcpyAsync(d_tree_meta_, &eff_tree, sizeof(VerifyTreeMeta), cudaMemcpyHostToDevice, stream_), "H2D d_tree_meta");
+    }
+
     // 1. Pre-compute PLE hashes + snapshot token_hist_ + submit parallel async NVMe prefetch BEFORE Layer 0
     std::array<std::array<uint64_t, 16>, kMaxVerifyBatch> batch_ple_rows{};
     std::array<uint64_t, kMaxVerifyBatch * 16>            flat_ple_rows{};
@@ -2055,9 +2220,17 @@ void Qwen4Model::forward_verify_batch(
     if (af.enable_ple && ple_assets_ok_) {
         const auto t_ple_sub0 = std::chrono::steady_clock::now();
         ple_ok = true;
+        std::array<int32_t, 3> saved_end_hist{};
         for (uint32_t t = 0; t < n_tokens; ++t) {
+            if (is_tree && static_cast<int>(t) == eff_tree.branch_b_idx) {
+                saved_end_hist = token_hist_;
+                token_hist_    = snapshots_[0].token_hist;
+            }
             batch_ple_rows[t] = compute_ple_ngram_rows(tokens[t]);
-            if (save_snapshots && t + 1 < n_tokens) {
+            if (is_tree && static_cast<int>(t) == eff_tree.branch_b_idx) {
+                tree_b_token_hist_ = token_hist_;
+                token_hist_        = saved_end_hist;
+            } else if (save_snapshots && t + 1 < n_tokens) {
                 snapshots_[t].token_hist = token_hist_;
             }
             for (size_t h = 0; h < 16; ++h) {
@@ -2124,18 +2297,32 @@ void Qwen4Model::forward_verify_batch(
                     gpu_grouped_rmsnorm(d_ple_k_8192_, static_cast<const float*>(ple_norm_key_->data),   d_ple_k_norm_, H, cfg_.hc_count, cfg_.rms_eps, stream_);
                     gpu_ple_gate(d_ple_q_norm_, d_ple_k_norm_, d_ple_v_2048_, d_ple_gated_, H, af.ple_sqrt_signed_gate, stream_);
                     gpu_grouped_rmsnorm(d_ple_gated_, static_cast<const float*>(ple_norm_conv_->data), d_ple_conv_in_, H, cfg_.hc_count, cfg_.rms_eps, stream_);
-                    gpu_ple_dilated_conv_add(
-                        d_ple_gated_, d_ple_conv_in_,
-                        static_cast<const half*>(ple_conv1d_->data),
-                        d_ple_conv_ring_, s_t, hc_dim, start_pos + t,
-                        af.ple_disable_conv, af.ple_rev_conv, stream_
-                    );
-                    if (save_snapshots && t + 1 < n_tokens && snapshots_[t].d_ple_ring) {
+                    if (is_tree && static_cast<int>(t) == eff_tree.branch_b_idx && d_ple_ring_tmp_ && snapshots_[0].d_ple_ring) {
                         check_cuda_m(
-                            cudaMemcpyAsync(snapshots_[t].d_ple_ring, d_ple_conv_ring_,
+                            cudaMemcpyAsync(d_ple_ring_tmp_, snapshots_[0].d_ple_ring,
                                             size_t(10) * hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
-                            "save ple snap"
+                            "copy ple snap0 to tmp"
                         );
+                        gpu_ple_dilated_conv_add(
+                            d_ple_gated_, d_ple_conv_in_,
+                            static_cast<const half*>(ple_conv1d_->data),
+                            d_ple_ring_tmp_, s_t, hc_dim, start_pos + 1u,
+                            af.ple_disable_conv, af.ple_rev_conv, stream_
+                        );
+                    } else {
+                        gpu_ple_dilated_conv_add(
+                            d_ple_gated_, d_ple_conv_in_,
+                            static_cast<const half*>(ple_conv1d_->data),
+                            d_ple_conv_ring_, s_t, hc_dim, start_pos + t,
+                            af.ple_disable_conv, af.ple_rev_conv, stream_
+                        );
+                        if (save_snapshots && t + 1 < n_tokens && snapshots_[t].d_ple_ring) {
+                            check_cuda_m(
+                                cudaMemcpyAsync(snapshots_[t].d_ple_ring, d_ple_conv_ring_,
+                                                size_t(10) * hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                "save ple snap"
+                            );
+                        }
                     }
                 }
             }
@@ -2241,7 +2428,7 @@ void Qwen4Model::forward_verify_batch(
                         d_batch_qkv_conv_, d_batch_attn_tmp_4096_,
                         d_cur_pos_, n_tokens, cfg_.max_seq_len, cfg_.rope_dim,
                         cfg_.rope_freq_base, cfg_.rms_eps,
-                        af.qsa_rope_interleaved, af.qsa_kv_mod, stream_
+                        af.qsa_rope_interleaved, af.qsa_kv_mod, stream_, d_tree_meta_
                     );
                 } else {
                     gpu_qsa_decode_batch_dpos(
@@ -2252,7 +2439,7 @@ void Qwen4Model::forward_verify_batch(
                         d_batch_qkv_conv_, d_batch_attn_tmp_4096_,
                         d_cur_pos_, n_tokens, cfg_.max_seq_len, cfg_.rope_dim,
                         cfg_.rope_freq_base, cfg_.rms_eps,
-                        af.qsa_rope_interleaved, af.qsa_kv_mod, stream_
+                        af.qsa_rope_interleaved, af.qsa_kv_mod, stream_, d_tree_meta_
                     );
                 }
                 gpu_matvec_batch(lw.attn_output->data, lw.attn_output->dtype, d_batch_attn_tmp_4096_, d_batch_branch_out_, 4096, H, n_tokens, 1.0f, false, stream_);
@@ -2272,32 +2459,47 @@ void Qwen4Model::forward_verify_batch(
                 gpu_matvec_batch(lw.ssm_beta_alpha->data, lw.ssm_beta_alpha->dtype, d_batch_branch_in_, d_batch_beta_alpha_, H, 64,    n_tokens, 1.0f, false, stream_);
                 if (save_snapshots) {
                     check_cuda_m(cudaMemcpyAsync(d_dn_replay_ba_[l], d_batch_beta_alpha_, static_cast<size_t>(n_tokens) * 64u * sizeof(float), cudaMemcpyDeviceToDevice, stream_), "save dn_replay_ba");
-                }
-                for (uint32_t t = 0; t < n_tokens; ++t) {
-                    if (save_snapshots) {
+                    for (uint32_t t = 0; t < n_tokens; ++t) {
                         check_cuda_m(cudaMemcpyAsync(
                             d_dn_replay_qkv_in_[l] + static_cast<size_t>(t) * 8192u,
                             d_batch_qkv_gate_ + static_cast<size_t>(t) * 12288u,
                             8192u * sizeof(float), cudaMemcpyDeviceToDevice, stream_
                         ), "save dn_replay_qkv_in");
                     }
-                    gpu_deltanet_conv_only(
-                        d_batch_qkv_gate_ + static_cast<size_t>(t) * 12288,
+                    gpu_deltanet_conv_tree_batch(
+                        d_batch_qkv_gate_,
                         static_cast<const float*>(lw.ssm_conv1d->data),
-                        d_conv_states_[l],
-                        d_batch_qkv_conv_ + static_cast<size_t>(t) * 8192,
-                        af.gdn_rev_conv, stream_
+                        d_conv_states_[l], d_dn_node0_conv_,
+                        d_batch_qkv_conv_, n_tokens, af.gdn_rev_conv, d_tree_meta_, stream_
+                    );
+                    gpu_deltanet_recurrence_tree_batch(
+                        d_batch_qkv_conv_, d_batch_qkv_gate_, d_batch_beta_alpha_,
+                        static_cast<const float*>(lw.ssm_a->data),
+                        static_cast<const float*>(lw.ssm_dt_bias->data),
+                        static_cast<const float*>(lw.ssm_norm->data),
+                        d_ssm_states_[l], d_dn_node0_ssm_, d_batch_attn_tmp_4096_,
+                        n_tokens, cfg_.rms_eps, af.gdn_tiled_qk, af.gdn_sigmoid_gate, af.gdn_swap_ba, d_tree_meta_, stream_
+                    );
+                } else {
+                    for (uint32_t t = 0; t < n_tokens; ++t) {
+                        gpu_deltanet_conv_only(
+                            d_batch_qkv_gate_ + static_cast<size_t>(t) * 12288,
+                            static_cast<const float*>(lw.ssm_conv1d->data),
+                            d_conv_states_[l],
+                            d_batch_qkv_conv_ + static_cast<size_t>(t) * 8192,
+                            af.gdn_rev_conv, stream_
+                        );
+                    }
+                    gpu_deltanet_recurrence_batch(
+                        d_batch_qkv_conv_, d_batch_qkv_gate_, d_batch_beta_alpha_,
+                        static_cast<const float*>(lw.ssm_a->data),
+                        static_cast<const float*>(lw.ssm_dt_bias->data),
+                        static_cast<const float*>(lw.ssm_norm->data),
+                        d_ssm_states_[l], d_batch_attn_tmp_4096_,
+                        nullptr, nullptr, nullptr,
+                        n_tokens, cfg_.rms_eps, af.gdn_tiled_qk, af.gdn_sigmoid_gate, af.gdn_swap_ba, stream_
                     );
                 }
-                gpu_deltanet_recurrence_batch(
-                    d_batch_qkv_conv_, d_batch_qkv_gate_, d_batch_beta_alpha_,
-                    static_cast<const float*>(lw.ssm_a->data),
-                    static_cast<const float*>(lw.ssm_dt_bias->data),
-                    static_cast<const float*>(lw.ssm_norm->data),
-                    d_ssm_states_[l], d_batch_attn_tmp_4096_,
-                    nullptr, nullptr, nullptr,
-                    n_tokens, cfg_.rms_eps, af.gdn_tiled_qk, af.gdn_sigmoid_gate, af.gdn_swap_ba, stream_
-                );
                 gpu_matvec_batch(lw.ssm_out->data, lw.ssm_out->dtype, d_batch_attn_tmp_4096_, d_batch_branch_out_, 4096, H, n_tokens, 1.0f, false, stream_);
                 emit_moe_pre_and_stage();
             };
@@ -3307,10 +3509,56 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         }
     }
 
-    const uint32_t N = K + 1;
+    const uint32_t K_a_draft = K;
+    bool     use_tree     = false;
+    uint32_t branch_b_idx = 0u;
+    int32_t  d1_b         = -1;
+    std::vector<SparseProb> q_b_dist;
+    VerifyTreeMeta tree_meta{};
+
+    if (!used_suffix && tree_spec_enabled_ && dflash2_ready_ && stochastic && K >= 1u && draft_dists[0].size() >= 2u) {
+        const int32_t d1_a = verify_tokens[1];
+        float q_d1_a = 0.0f;
+        for (const auto& sp : draft_dists[0]) {
+            if (sp.token == d1_a) { q_d1_a = sp.prob; break; }
+        }
+        const float rem_mass = 1.0f - q_d1_a;
+        if (q_d1_a < 0.70f && rem_mass >= 0.15f) {
+            // Build exact without-replacement q_B(v) over remaining DFlash2 slot-1 candidates
+            q_b_dist.reserve(draft_dists[0].size());
+            float sum_qb = 0.0f;
+            for (const auto& sp : draft_dists[0]) {
+                if (sp.token != d1_a && sp.prob > 0.0f) {
+                    q_b_dist.push_back({sp.token, sp.prob});
+                    sum_qb += sp.prob;
+                }
+            }
+            if (sum_qb > 1e-7f && !q_b_dist.empty()) {
+                for (auto& sp : q_b_dist) sp.prob /= sum_qb;
+                d1_b = sample_from_sparse(q_b_dist);
+
+                const uint32_t K_a = std::min<uint32_t>(K, 4u); // N = K_a + 2 <= 6
+                K            = K_a;
+                branch_b_idx = K_a + 1u;
+                verify_tokens[branch_b_idx] = d1_b;
+                use_tree     = true;
+
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    tree_meta.depth[i]         = static_cast<uint8_t>(i);
+                    tree_meta.ancestor_mask[i] = static_cast<uint8_t>((1u << (i + 1u)) - 1u);
+                }
+                tree_meta.depth[branch_b_idx]         = 1u;
+                tree_meta.ancestor_mask[branch_b_idx] = static_cast<uint8_t>(1u | (1u << branch_b_idx));
+                tree_meta.branch_b_idx                = static_cast<int32_t>(branch_b_idx);
+            }
+        }
+    }
+    (void)K_a_draft;
+
+    const uint32_t N = use_tree ? (K + 2u) : (K + 1u);
     const auto t_draft_end = std::chrono::steady_clock::now();
 
-    // 2. Verify all N = K + 1 tokens in one batched pass
+    // 2. Verify all N tokens in one batched pass (linear chain or 2-branch tree inside same CUDA Graph)
     forward_verify_batch(
         verify_tokens.data(), N, start_pos, true, LogitMode::All,
         res.unique_experts_sum, res.total_experts_sum,
@@ -3318,7 +3566,8 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         &res.cpu_l0_23_ms, &res.cpu_l24_39_ms, &res.cpu_p1_ms, &res.cpu_p2_ms,
         &res.hot_l0_23_sum, &res.hot_l24_39_sum, &res.ple_ms,
         &res.gpu_l0_23_ms, &res.gpu_l24_39_ms,
-        &res.misc_flt_ms, &res.misc_gl_ms
+        &res.misc_flt_ms, &res.misc_gl_ms,
+        use_tree ? &tree_meta : nullptr
     );
     const auto t_after_batch = std::chrono::steady_clock::now();
 
@@ -3331,8 +3580,9 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         return false;
     };
 
-    uint32_t accepted  = 0;
-    int32_t  final_tok = 0;
+    uint32_t accepted          = 0;
+    int32_t  final_tok         = 0;
+    bool     branch_b_accepted = false;
 
     if (!stochastic) {
         std::array<int32_t, kMaxVerifyBatch> target_argmax{};
@@ -3411,6 +3661,57 @@ SpecStepResult Qwen4Model::speculative_decode_step(
                     break;
                 }
                 ++accepted;
+            } else if (use_tree && k == 0u) {
+                // Exact 2-stage Leviathan tree sampler at slot 1
+                std::vector<SparseProb> r1;
+                float Z1 = 0.0f;
+                for (const auto& sp : p_dist) {
+                    const float diff = std::max(0.0f, sp.prob - find_prob(draft_dists[0], sp.token));
+                    if (diff > 0.0f) {
+                        r1.push_back({sp.token, diff});
+                        Z1 += diff;
+                    }
+                }
+                if (Z1 > 1e-12f) {
+                    for (auto& r : r1) r.prob /= Z1;
+                } else {
+                    r1 = p_dist;
+                }
+
+                const float r1_b = find_prob(r1, d1_b);
+                const float q_b  = find_prob(q_b_dist, d1_b);
+                if (q_b > 0.0f && u01(rng_) * q_b <= r1_b) {
+                    res.emitted_tokens.push_back(d1_b);
+                    if (!is_stop_tok(d1_b)) {
+                        res.tree_b2_hit   = true;
+                        branch_b_accepted = true;
+                        accepted          = 1u;
+                        final_tok         = sample_from_sparse(p_dists[branch_b_idx]);
+                        res.emitted_tokens.push_back(final_tok);
+                    }
+                    rejected = true;
+                    break;
+                }
+
+                // Branch B also rejected: sample from exact second-stage residual r2 = max(0, r1 - q_B) / Z2
+                std::vector<SparseProb> r2;
+                float Z2 = 0.0f;
+                for (const auto& sp : r1) {
+                    const float diff = std::max(0.0f, sp.prob - find_prob(q_b_dist, sp.token));
+                    if (diff > 0.0f) {
+                        r2.push_back({sp.token, diff});
+                        Z2 += diff;
+                    }
+                }
+                if (Z2 > 1e-12f) {
+                    for (auto& r : r2) r.prob /= Z2;
+                    final_tok = sample_from_sparse(r2);
+                } else {
+                    final_tok = sample_from_sparse(r1);
+                }
+                res.emitted_tokens.push_back(final_tok);
+                rejected = true;
+                break;
             } else {
                 std::vector<SparseProb> resid;
                 float sum_r = 0.0f;
@@ -3439,16 +3740,31 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     }
     const auto t_after_accept = std::chrono::steady_clock::now();
 
-    // 4. Rollback DeltaNet + PLE state if any draft was rejected
+    // 4. Rollback DeltaNet + PLE state if any draft was rejected (or Branch B accepted)
     const auto t_rb0 = std::chrono::steady_clock::now();
-    if (accepted < K) {
+    if (branch_b_accepted) {
+        restore_snapshot_tree_branch_b(branch_b_idx, start_pos);
+    } else if (accepted < K) {
         restore_snapshot(accepted);
     }
     const auto t_rb1 = std::chrono::steady_clock::now();
 
     // 5. Refresh drafter state with committed verified rows (async on stream_!)
     if (dflash2_ready_) {
-        dflash2_->ingest_context_taps(d_dflash2_taps_, accepted + 1u, start_pos, stream_);
+        if (branch_b_accepted) {
+            const size_t tap_stride = static_cast<size_t>(5u) * cfg_.hidden_dim;
+            check_cuda_m(
+                cudaMemcpyAsync(
+                    d_dflash2_taps_ + tap_stride,
+                    d_dflash2_taps_ + static_cast<size_t>(branch_b_idx) * tap_stride,
+                    tap_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream_
+                ),
+                "tree copy dflash2 tap B"
+            );
+            dflash2_->ingest_context_taps(d_dflash2_taps_, 2u, start_pos, stream_);
+        } else {
+            dflash2_->ingest_context_taps(d_dflash2_taps_, accepted + 1u, start_pos, stream_);
+        }
     } else {
         if (used_suffix || K == 0) {
             mtp_forward_step(d_mtp_prev_H_, verify_tokens[0], start_pos - 1, false, sampler);

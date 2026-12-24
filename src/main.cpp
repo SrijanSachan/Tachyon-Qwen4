@@ -70,6 +70,7 @@ struct BenchRun {
     double               avg_ple_wait_ms = 0.0;
     double               avg_draft_k     = 0.0;
     double               suffix_pct      = 0.0;
+    uint64_t             tree_b2_hits    = 0u;
 };
 
 void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCorePool& pool) {
@@ -494,6 +495,7 @@ BenchRun run_generation(
             hot_l2439_acc  += sr.hot_l24_39_sum;
             tot_exps_acc   += sr.total_experts_sum;
             if (sr.used_suffix) ++suffix_rounds;
+            if (sr.tree_b2_hit) ++out.tree_b2_hits;
             ++rounds;
 
             bool keep_going = true;
@@ -884,6 +886,7 @@ static void run_chat_turn(
     uint64_t hot_l023_acc   = 0u;
     uint64_t hot_l2439_acc  = 0u;
     uint64_t tot_exps_acc   = 0u;
+    uint64_t tree_b2_acc    = 0u;
 
     const uint32_t ctx_room    = (model.config().max_seq_len > chat_pos + 4u)
                                      ? (model.config().max_seq_len - chat_pos - 4u)
@@ -948,6 +951,7 @@ static void run_chat_turn(
             hot_l023_acc   += sr.hot_l0_23_sum;
             hot_l2439_acc  += sr.hot_l24_39_sum;
             tot_exps_acc   += sr.total_experts_sum;
+            if (sr.tree_b2_hit) ++tree_b2_acc;
             ++rounds;
 
             bool keep_going = true;
@@ -976,8 +980,8 @@ static void run_chat_turn(
         const double uniq_exp = rounds > 0u ? (static_cast<double>(uniq_exps_acc) / (rounds * 40.0)) : 8.0;
         const double hot_l023  = tot_exps_acc > 0u ? (100.0 * hot_l023_acc / (tot_exps_acc * 24.0 / 40.0)) : 0.0;
         const double hot_l2439 = tot_exps_acc > 0u ? (100.0 * hot_l2439_acc / (tot_exps_acc * 16.0 / 40.0)) : 0.0;
-        std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot=%.1f%%/%.1f%% | uniq_exp=%.1f/layer | ctx=%u/%u | effort=%s%s]\n",
-                    gen_count, gen_ms, tok_s, accept, avg_emit, avg_k, hot_l023, hot_l2439, uniq_exp,
+        std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | b2=%llu | hot=%.1f%%/%.1f%% | uniq_exp=%.1f/layer | ctx=%u/%u | effort=%s%s]\n",
+                    gen_count, gen_ms, tok_s, accept, avg_emit, avg_k, static_cast<unsigned long long>(tree_b2_acc), hot_l023, hot_l2439, uniq_exp,
                     chat_pos, model.config().max_seq_len, effort_name(effort),
                     model.turbo_tail_skip() ? " | TURBO" : "");
     }
@@ -1261,6 +1265,14 @@ int main(int argc, char** argv) {
             std::printf("[SelfTest] GPU Top-K Sparse Verify         : %s (max_err=%.2e)\n",
                         (tk_err >= 0.0f && tk_err < 1e-6f) ? "PASS" : "FAIL", tk_err);
         }
+        {
+            const auto tr = model.self_test_two_branch_tree();
+            const bool tr_ok = (tr.logit_err >= 0.0f && tr.logit_err < 1e-4f &&
+                                tr.next_err  >= 0.0f && tr.next_err  < 1e-4f &&
+                                tr.dist_err  >= 0.0f && tr.dist_err  < 1e-6f);
+            std::printf("[SelfTest] 2-Branch Tree Exactness       : %s (logit_err=%.2e next_err=%.2e dist_err=%.2e)\n",
+                        tr_ok ? "PASS" : "FAIL", tr.logit_err, tr.next_err, tr.dist_err);
+        }
 
         if (model.drafter_available()) {
             model.set_hot_cache_enabled(false);
@@ -1353,9 +1365,9 @@ int main(int argc, char** argv) {
 
                 const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
                 const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
-                std::printf("  [Stoch Adapt+Suf] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                std::printf("  [Stoch Adapt+Suf] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%% b2=%llu) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                             ras.tok_s, ras.avg_draft_ms + ras.avg_verify_ms,
-                            ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras.hot_l0_23_pct, ras.hot_l24_39_pct,
+                            ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, static_cast<unsigned long long>(ras.tree_b2_hits), ras.avg_uniq_exps, ras.hot_l0_23_pct, ras.hot_l24_39_pct,
                             ras.avg_draft_ms, ras.avg_verify_ms,
                             ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
                 std::printf("      -> oth breakdown: sample=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
@@ -1480,8 +1492,8 @@ int main(int argc, char** argv) {
                     const auto rcs_ad = run_generation(
                         model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false
                     );
-                    std::printf("  [ChatStoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | draft=%.1fms verify=%.1fms\n",
-                                rcs_ad.tok_s, rcs_ad.accept_rate, rcs_ad.avg_emitted, rcs_ad.avg_draft_k, rcs_ad.suffix_pct,
+                    std::printf("  [ChatStoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%% b2=%llu) | draft=%.1fms verify=%.1fms\n",
+                                rcs_ad.tok_s, rcs_ad.accept_rate, rcs_ad.avg_emitted, rcs_ad.avg_draft_k, rcs_ad.suffix_pct, static_cast<unsigned long long>(rcs_ad.tree_b2_hits),
                                 rcs_ad.avg_draft_ms, rcs_ad.avg_verify_ms);
 
                     cs_sc.use_reflex_bandit = true;
@@ -1490,8 +1502,8 @@ int main(int argc, char** argv) {
                         model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false
                     );
                     const auto csb = model.reflex_bandit();
-                    std::printf("  [ChatStoch Bandit   ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
-                                rcs.tok_s, rcs.accept_rate, rcs.avg_emitted, rcs.avg_draft_k);
+                    std::printf("  [ChatStoch Bandit   ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f b2=%llu) | arms=",
+                                rcs.tok_s, rcs.accept_rate, rcs.avg_emitted, rcs.avg_draft_k, static_cast<unsigned long long>(rcs.tree_b2_hits));
                     if (use_dflash2) {
                         std::printf("%llu/%llu/%llu/%llu/%llu/%llu\n",
                                     static_cast<unsigned long long>(csb.arm_pulls[0]),
@@ -1547,7 +1559,7 @@ int main(int argc, char** argv) {
 
                 if (line.front() == '/') {
                     if (line == "/help") {
-                        std::printf("[Commands] /effort [off|low|high] | /maxtok <N> | /bandit | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                        std::printf("[Commands] /effort [off|low|high] | /maxtok <N> | /bandit | /tree | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
                     } else if (line == "/bandit") {
                         auto cur_sc = model.spec_config();
                         cur_sc.use_reflex_bandit = !cur_sc.use_reflex_bandit;
@@ -1572,6 +1584,9 @@ int main(int argc, char** argv) {
                     } else if (line == "/effort high" || line == "/effort on") {
                         cur_effort = EffortLevel::High;
                         std::printf("[Effort] Set to HIGH (full reasoning)\n");
+                    } else if (line == "/tree") {
+                        model.set_tree_spec_enabled(!model.tree_spec_enabled());
+                        std::printf("[Tree] Lossless 2-branch T>0 speculative tree: %s\n", model.tree_spec_enabled() ? "ON" : "OFF");
                     } else if (line == "/turbo") {
                         model.set_turbo_tail_skip(!model.turbo_tail_skip());
                         std::printf("[Turbo] Cold rank-7 m=1 tail-skip: %s\n", model.turbo_tail_skip() ? "ON" : "OFF");

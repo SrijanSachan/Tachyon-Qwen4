@@ -11,6 +11,14 @@ namespace qwen4 {
 
 constexpr uint32_t kMaxGpuTopK = 64;
 
+// Strike E4.3: Invariant 16-byte device tree descriptor for lossless 2-branch speculative tree
+// inside existing W = 1..6 CUDA Graphs.
+struct VerifyTreeMeta {
+    uint8_t depth[6];         // Linear: {0,1,2,3,4,5} | 2-Branch (branch_b_idx = N-1): {0,1,...,N-2, 1}
+    uint8_t ancestor_mask[6]; // Linear: (1<<(t+1))-1  | Branch B (N-1): (1<<0) | (1<<(N-1))
+    int32_t branch_b_idx;     // 0 = linear chain (disabled) | N-1 (2..5) = Branch B leaf whose parent is node 0
+};
+
 void gpu_matvec(
     const void*  d_weight,
     ggml_type    wtype,
@@ -502,24 +510,25 @@ void gpu_fused_gate_up_swiglu_batch(
 
 // Strike #2: Graphed QSA decode batch reading start_pos from a 4-byte device pointer
 void gpu_qsa_decode_batch_dpos(
-    const float*    d_q_and_gate_batch, // [batch_n * 8192]
-    const float*    d_k_batch,          // [batch_n * 512]
-    const float*    d_v_batch,          // [batch_n * 512]
-    const float*    d_q_norm_256,
-    const float*    d_k_norm_256,
-    half*           d_k_cache,
-    half*           d_v_cache,
-    float*          d_q_tmp_4096,       // scratch [4096]
-    float*          d_out_batch,        // [batch_n * 4096]
-    const uint32_t* d_start_pos,        // 4-byte device pointer holding start_pos
-    uint32_t        batch_n,            // 1..4
-    uint32_t        max_seq,
-    uint32_t        rope_dim,
-    float           rope_freq_base,
-    float           eps,
-    bool            rope_interleaved,
-    bool            kv_mod,
-    cudaStream_t    stream
+    const float*          d_q_and_gate_batch, // [batch_n * 8192]
+    const float*          d_k_batch,          // [batch_n * 512]
+    const float*          d_v_batch,          // [batch_n * 512]
+    const float*          d_q_norm_256,
+    const float*          d_k_norm_256,
+    half*                 d_k_cache,
+    half*                 d_v_cache,
+    float*                d_q_tmp_4096,       // scratch [4096]
+    float*                d_out_batch,        // [batch_n * 4096]
+    const uint32_t*       d_start_pos,        // 4-byte device pointer holding start_pos
+    uint32_t              batch_n,            // 1..6
+    uint32_t              max_seq,
+    uint32_t              rope_dim,
+    float                 rope_freq_base,
+    float                 eps,
+    bool                  rope_interleaved,
+    bool                  kv_mod,
+    cudaStream_t          stream,
+    const VerifyTreeMeta* d_tree_meta = nullptr
 );
 
 // Strike E4.1: Fused HC down (Q8_0 SoA) + SiLU(0..255) (keeps 256..259 raw for post_scatter)
@@ -598,26 +607,70 @@ void gpu_qsa_decode_step_k8v4(
 );
 
 void gpu_qsa_decode_batch_dpos_k8v4(
-    const float*    d_q_and_gate_batch,
-    const float*    d_k_batch,
-    const float*    d_v_batch,
-    const float*    d_q_norm_256,
-    const float*    d_k_norm_256,
-    int8_t*         d_k8_q,
-    half*           d_k8_s,
-    uint8_t*        d_v4_q,
-    half*           d_v4_s,
-    float*          d_q_tmp_4096,
-    float*          d_out_batch,
-    const uint32_t* d_start_pos,
-    uint32_t        batch_n,
-    uint32_t        max_seq,
-    uint32_t        rope_dim,
-    float           rope_freq_base,
-    float           eps,
-    bool            rope_interleaved,
-    bool            kv_mod,
-    cudaStream_t    stream
+    const float*          d_q_and_gate_batch,
+    const float*          d_k_batch,
+    const float*          d_v_batch,
+    const float*          d_q_norm_256,
+    const float*          d_k_norm_256,
+    int8_t*               d_k8_q,
+    half*                 d_k8_s,
+    uint8_t*              d_v4_q,
+    half*                 d_v4_s,
+    float*                d_q_tmp_4096,
+    float*                d_out_batch,
+    const uint32_t*       d_start_pos,
+    uint32_t              batch_n,
+    uint32_t              max_seq,
+    uint32_t              rope_dim,
+    float                 rope_freq_base,
+    float                 eps,
+    bool                  rope_interleaved,
+    bool                  kv_mod,
+    cudaStream_t          stream,
+    const VerifyTreeMeta* d_tree_meta = nullptr
+);
+
+// Strike E4.3: Copy 1 KV slot (src_pos -> dst_pos) when Branch B is accepted
+void gpu_qsa_copy_kv_slot_fp16(
+    half* d_k_cache, half* d_v_cache,
+    uint32_t src_pos, uint32_t dst_pos, cudaStream_t stream
+);
+
+void gpu_qsa_copy_kv_slot_k8v4(
+    int8_t* d_k8_q, half* d_k8_s, uint8_t* d_v4_q, half* d_v4_s,
+    uint32_t src_pos, uint32_t dst_pos, cudaStream_t stream
+);
+
+// Strike E4.3: Tree-aware DeltaNet conv1d + recurrence batch kernels (branch_b_idx==0 -> exact linear chain)
+void gpu_deltanet_conv_tree_batch(
+    const float*          d_qkv_gate_batch,
+    const float*          d_conv_weight,
+    float*                d_conv_state,
+    float*                d_node0_conv_scratch,
+    float*                d_qkv_conv_out_batch,
+    uint32_t              batch_n,
+    bool                  rev_conv,
+    const VerifyTreeMeta* d_tree_meta,
+    cudaStream_t          stream
+);
+
+void gpu_deltanet_recurrence_tree_batch(
+    const float*          d_qkv_conv_batch,
+    const float*          d_qkv_gate_batch,
+    const float*          d_beta_alpha_batch,
+    const float*          d_ssm_a_32,
+    const float*          d_ssm_dt_bias_32,
+    const float*          d_ssm_norm_128,
+    float*                d_ssm_state,
+    float*                d_node0_ssm_scratch,
+    float*                d_out_batch,
+    uint32_t              batch_n,
+    float                 eps,
+    bool                  tiled_qk,
+    bool                  use_sigmoid_gate,
+    bool                  swap_ba,
+    const VerifyTreeMeta* d_tree_meta,
+    cudaStream_t          stream
 );
 
 // Strike #2: Reference Q8_0 / Q6_K launchers for startup self-tests
