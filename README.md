@@ -165,6 +165,25 @@ cmake --build build --config Release --parallel 8
 - `--bench` · `--test-dflash2`
 
 ---
+## Acknowledgments & Design Inspirations
+
+All CUDA kernels, AVX2 MoE routines, memory tiering, speculative decoding, and serving code in this repository are **clean-room implementations written from scratch** in C++20/CUDA. No source code was copied from external inference engines.
+
+Several architectural ideas and optimization insights were informed by studying the open-source Qwen4 and local-inference ecosystem:
+
+- **Basalt / Basalt-Ada** — Inspiration for fused Hyper-Connection execution (`hc_fused`), `k8v4` quantized KV storage, in-place indexed draft vocabulary with dynamic context slots, and 8-way set-associative direct PLE row caching.
+- **extensa** — Inspiration for direct unbuffered NVMe PLE streaming, static offline warm-expert frequency profiling, and lossless 2-branch `T > 0` speculative tree verification.
+- **Strata** — Inspiration for static hot-expert profiling on low-VRAM GPUs and opt-in rank-7 cold-expert skipping (`TailSkip-M1` / `/turbo`).
+- **qwen4_fast & VortexQ** — Inspiration for compact 40 KB offline expert frequency profiles (`hot_freq`), `SFX_MIN`-gated longest-match suffix drafting, and reasoning-loop guardrails.
+- **Ignis** — Inspiration for multi-turn KV and recurrent state prefix survival across conversational turns.
+- **NeuralSplice** — Inspiration for lightweight online bandit control (`ReflexBandit`) over speculative draft depth.
+- **Ember Engine** — Cross-check insights for GPU top-k sparse verification and speculative cache consistency.
+
+### Dependencies & Model Credits
+- **[ggml](https://github.com/ggml-org/ggml)** (MIT) — GGUF container parsing and CPU reference baseline.
+- **[cpp-httplib](https://github.com/yhirose/cpp-httplib)** (MIT) & **[nlohmann/json](https://github.com/nlohmann/json)** (MIT) — Native zero-Python OpenAI HTTP/SSE server.
+- **Qwen4-35B-A3B** (Alibaba Qwen Team), **UD-Q3_K_XL** (Unsloth), and **DFlash2** (RadixArk) — Target model weights and block-diffusion speculative drafter.
+- **Foundational Papers:** Speculative Decoding (Leviathan et al., ICML 2023), Gated Delta Networks (Yang et al., ICLR 2025), and Hyper-Connections (Zhu et al., 2024/2025).
 
 ## License
 
