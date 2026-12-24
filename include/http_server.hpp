@@ -24,6 +24,7 @@ struct HttpServerConfig {
     std::vector<int32_t> nl2_ids;
     std::vector<int32_t> stop_tokens;
     bool        use_dflash2    = true;
+    std::string cors_origin;   // "" = strict loopback-only; "*" = allow all (explicit opt-in)
 };
 
 class HttpServer {

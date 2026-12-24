@@ -553,58 +553,128 @@ Qwen4Model::~Qwen4Model() {
     if (stream_)            { cudaStreamDestroy(stream_);           stream_ = nullptr; }
 }
 
-void Qwen4Model::set_kv_format(bool use_k8v4, uint32_t hot_max_mib, uint32_t hot_min_free_mib) {
-    const KvCacheMode target = use_k8v4 ? KvCacheMode::K8V4 : KvCacheMode::FP16;
-    if (cfg_.kv_mode == target) {
-        return;
+bool Qwen4Model::reconfigure_kv(
+    uint32_t     new_max_seq_len,
+    bool         use_k8v4,
+    uint32_t     hot_max_mib,
+    uint32_t     hot_min_free_mib,
+    std::string* out_error
+) {
+    // Clamp and round down to multiple of 256 within [2048 .. 131072]
+    uint32_t req_seq = std::clamp<uint32_t>(new_max_seq_len, 2048u, 131072u);
+    req_seq = (req_seq / 256u) * 256u;
+    if (req_seq < 2048u) req_seq = 2048u;
+
+    const KvCacheMode target_mode = use_k8v4 ? KvCacheMode::K8V4 : KvCacheMode::FP16;
+    if (cfg_.kv_mode == target_mode && cfg_.max_seq_len == req_seq) {
+        return true;
     }
 
-    check_cuda_m(cudaStreamSynchronize(stream_), "sync set_kv_format");
+    // 6 GB VRAM safety guard: FP16 QSA KV = 20 MiB/1K (32K = 640 MiB); k8v4 = 8.125 MiB/1K (128K = 1040 MiB)
+    if (!use_k8v4 && req_seq > 32768u) {
+        if (out_error) {
+            *out_error = "FP16 KV supports up to 32K on 6 GB VRAM; switch to k8v4 for 64K-128K";
+        }
+        return false;
+    }
+
+    const KvCacheMode old_mode    = cfg_.kv_mode;
+    const uint32_t    old_max_seq = cfg_.max_seq_len;
+
+    check_cuda_m(cudaStreamSynchronize(stream_), "sync reconfigure_kv");
+    if (snap_stream_ && snap_in_flight_) {
+        check_cuda_m(cudaStreamSynchronize(snap_stream_), "sync snap reconfigure_kv");
+        snap_in_flight_ = false;
+    }
     destroy_cuda_graphs();
     clear_static_hot_cache();
 
-    for (auto*& p : d_k_caches_) free_dev(p);
-    for (auto*& p : d_v_caches_) free_dev(p);
-    for (auto*& p : d_k8_q_)     free_dev(p);
-    for (auto*& p : d_k8_s_)     free_dev(p);
-    for (auto*& p : d_v4_q_)     free_dev(p);
-    for (auto*& p : d_v4_s_)     free_dev(p);
+    auto free_all_qsa_kv = [&]() {
+        for (auto*& p : d_k_caches_) free_dev(p);
+        for (auto*& p : d_v_caches_) free_dev(p);
+        for (auto*& p : d_k8_q_)     free_dev(p);
+        for (auto*& p : d_k8_s_)     free_dev(p);
+        for (auto*& p : d_v4_q_)     free_dev(p);
+        for (auto*& p : d_v4_s_)     free_dev(p);
+    };
 
-    cfg_.kv_mode  = target;
-    qsa_kv_bytes_ = 0u;
-    for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
-        if (!layers_[l].is_qsa) continue;
-        if (cfg_.kv_mode == KvCacheMode::K8V4) {
-            const size_t k_q_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 256u;
-            const size_t k_s_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 8u;
-            const size_t v_q_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 128u;
-            const size_t v_s_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 8u;
-            alloc_dev(d_k8_q_[l], k_q_n, "d_k8_q");
-            alloc_dev(d_k8_s_[l], k_s_n, "d_k8_s");
-            alloc_dev(d_v4_q_[l], v_q_n, "d_v4_q");
-            alloc_dev(d_v4_s_[l], v_s_n, "d_v4_s");
-            qsa_kv_bytes_ += k_q_n * sizeof(int8_t) + k_s_n * sizeof(half)
+    auto try_alloc_qsa_kv = [&](uint32_t seq_len, KvCacheMode mode, size_t& out_bytes) -> bool {
+        out_bytes = 0u;
+        for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+            if (!layers_[l].is_qsa) continue;
+            if (mode == KvCacheMode::K8V4) {
+                const size_t k_q_n = static_cast<size_t>(seq_len) * 2u * 256u;
+                const size_t k_s_n = static_cast<size_t>(seq_len) * 2u * 8u;
+                const size_t v_q_n = static_cast<size_t>(seq_len) * 2u * 128u;
+                const size_t v_s_n = static_cast<size_t>(seq_len) * 2u * 8u;
+                if (cudaMalloc(&d_k8_q_[l], k_q_n * sizeof(int8_t))  != cudaSuccess ||
+                    cudaMalloc(&d_k8_s_[l], k_s_n * sizeof(half))    != cudaSuccess ||
+                    cudaMalloc(&d_v4_q_[l], v_q_n * sizeof(uint8_t)) != cudaSuccess ||
+                    cudaMalloc(&d_v4_s_[l], v_s_n * sizeof(half))    != cudaSuccess) {
+                    free_all_qsa_kv();
+                    return false;
+                }
+                out_bytes += k_q_n * sizeof(int8_t) + k_s_n * sizeof(half)
                            + v_q_n * sizeof(uint8_t) + v_s_n * sizeof(half);
-        } else {
-            const size_t kv_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 256u;
-            alloc_dev(d_k_caches_[l], kv_n, "d_k_cache");
-            alloc_dev(d_v_caches_[l], kv_n, "d_v_cache");
-            qsa_kv_bytes_ += 2u * kv_n * sizeof(half);
+            } else {
+                const size_t kv_n = static_cast<size_t>(seq_len) * 2u * 256u;
+                if (cudaMalloc(&d_k_caches_[l], kv_n * sizeof(half)) != cudaSuccess ||
+                    cudaMalloc(&d_v_caches_[l], kv_n * sizeof(half)) != cudaSuccess) {
+                    free_all_qsa_kv();
+                    return false;
+                }
+                out_bytes += 2u * kv_n * sizeof(half);
+            }
         }
+        return true;
+    };
+
+    free_all_qsa_kv();
+    size_t new_bytes = 0u;
+    if (!try_alloc_qsa_kv(req_seq, target_mode, new_bytes)) {
+        size_t old_bytes = 0u;
+        (void)try_alloc_qsa_kv(old_max_seq, old_mode, old_bytes);
+        cfg_.kv_mode     = old_mode;
+        cfg_.max_seq_len = old_max_seq;
+        qsa_kv_bytes_    = old_bytes;
+        reset_state();
+        (void)build_static_iq3s_hot_cache(hot_max_mib, hot_min_free_mib);
+        if (out_error) {
+            *out_error = "Insufficient VRAM for requested context window; reverted to previous KV configuration.";
+        }
+        return false;
     }
 
+    cfg_.kv_mode     = target_mode;
+    cfg_.max_seq_len = req_seq;
+    qsa_kv_bytes_    = new_bytes;
     reset_state();
-    const uint32_t hot_cnt = build_static_iq3s_hot_cache(hot_max_mib, hot_min_free_mib);
+
+    // At 128K k8v4, KV takes ~1040 MiB — allow 0 HotCache experts cleanly if free VRAM is below reserve.
+    const uint32_t eff_hot_max  = (req_seq >= 131072u) ? 0u : hot_max_mib;
+    const uint32_t eff_min_free = (req_seq >= 131072u) ? std::min<uint32_t>(hot_min_free_mib, 900u) : hot_min_free_mib;
+    const uint32_t hot_cnt      = (eff_hot_max > 0u) ? build_static_iq3s_hot_cache(eff_hot_max, eff_min_free) : 0u;
+
     size_t vf = 0, vt = 0;
     cudaMemGetInfo(&vf, &vt);
-    std::printf("[QSA KV] Switched live to %s | VRAM=%.1f MiB | HotCache=%u experts | VRAM free=%.2f GiB\n",
+    std::printf("[QSA KV] Reconfigured live: ctx=%u | format=%s | VRAM=%.1f MiB | HotCache=%u experts | VRAM free=%.2f GiB\n",
+                cfg_.max_seq_len,
                 use_k8v4 ? "k8v4" : "fp16",
                 qsa_kv_vram_mib(),
                 hot_cnt,
                 static_cast<double>(vf) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
+void Qwen4Model::set_kv_format(bool use_k8v4, uint32_t hot_max_mib, uint32_t hot_min_free_mib) {
+    (void)reconfigure_kv(cfg_.max_seq_len, use_k8v4, hot_max_mib, hot_min_free_mib, nullptr);
 }
 
 void Qwen4Model::reset_state() {
+    if (snap_stream_ && snap_in_flight_) {
+        check_cuda_m(cudaStreamSynchronize(snap_stream_), "sync snap_stream reset");
+        snap_in_flight_ = false;
+    }
     token_hist_ = {ple_eos_id_, ple_eos_id_, ple_eos_id_};
     if (d_dn_state_slab_ && dn_state_slab_bytes_ > 0u) {
         check_cuda_m(cudaMemsetAsync(d_dn_state_slab_, 0, dn_state_slab_bytes_, stream_), "zero dn_state_slab");
@@ -1781,6 +1851,10 @@ int32_t Qwen4Model::mtp_forward_step(
 // ============================================================================
 
 void Qwen4Model::restore_snapshot(uint32_t snap_idx) {
+    if (snap_in_flight_ && snap_done_event_) {
+        check_cuda_m(cudaStreamWaitEvent(stream_, snap_done_event_, 0), "wait snap_done restore");
+        snap_in_flight_ = false;
+    }
     const StateSnapshot& snap = snapshots_[snap_idx];
     const uint32_t kept = snap_idx + 1u;
     const auto& af = cfg_.arch;
@@ -1826,24 +1900,26 @@ float Qwen4Model::self_test_deltanet_replay_rollback() {
     const int32_t tn[1] = { 500 };
     uint32_t du = 0u, dt = 0u;
 
-    reset_state();
-    forward_verify_batch(t4, 4u, 0u, true, LogitMode::None, du, dt);
-    restore_snapshot(1u); // kept = 2 tokens ([100, 200])
-    forward_verify_batch(tn, 1u, 2u, false, LogitMode::All, du, dt);
     std::vector<float> l_rb(cfg_.vocab_size);
-    check_cuda_m(cudaMemcpyAsync(l_rb.data(), d_batch_logits_, cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "rb st logits");
-    check_cuda_m(cudaStreamSynchronize(stream_), "rb st sync");
-
-    reset_state();
-    forward_verify_batch(t2, 2u, 0u, false, LogitMode::None, du, dt);
-    forward_verify_batch(tn, 1u, 2u, false, LogitMode::All, du, dt);
     std::vector<float> l_ref(cfg_.vocab_size);
-    check_cuda_m(cudaMemcpyAsync(l_ref.data(), d_batch_logits_, cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "rb ref logits");
-    check_cuda_m(cudaStreamSynchronize(stream_), "rb ref sync");
-
     float mx = 0.0f;
-    for (size_t i = 0; i < cfg_.vocab_size; ++i) {
-        mx = std::max(mx, std::fabs(l_rb[i] - l_ref[i]));
+    for (int iter = 0; iter < 3; ++iter) {
+        reset_state();
+        forward_verify_batch(t4, 4u, 0u, true, LogitMode::None, du, dt);
+        restore_snapshot(1u); // kept = 2 tokens ([100, 200])
+        forward_verify_batch(tn, 1u, 2u, false, LogitMode::All, du, dt);
+        check_cuda_m(cudaMemcpyAsync(l_rb.data(), d_batch_logits_, cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "rb st logits");
+        check_cuda_m(cudaStreamSynchronize(stream_), "rb st sync");
+
+        reset_state();
+        forward_verify_batch(t2, 2u, 0u, false, LogitMode::None, du, dt);
+        forward_verify_batch(tn, 1u, 2u, false, LogitMode::All, du, dt);
+        check_cuda_m(cudaMemcpyAsync(l_ref.data(), d_batch_logits_, cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "rb ref logits");
+        check_cuda_m(cudaStreamSynchronize(stream_), "rb ref sync");
+
+        for (size_t i = 0; i < cfg_.vocab_size; ++i) {
+            mx = std::max(mx, std::fabs(l_rb[i] - l_ref[i]));
+        }
     }
     reset_state();
     return mx;
@@ -2133,6 +2209,10 @@ Qwen4Model::Q8Dp4aSelfTestResult Qwen4Model::self_test_q8_dp4a_vs_fp32() {
 }
 
 void Qwen4Model::restore_snapshot_tree_branch_b(uint32_t branch_b_idx, uint32_t branch_b_len, uint32_t start_pos) {
+    if (snap_in_flight_ && snap_done_event_) {
+        check_cuda_m(cudaStreamWaitEvent(stream_, snap_done_event_, 0), "wait snap_done tree restore");
+        snap_in_flight_ = false;
+    }
     const auto& af = cfg_.arch;
     const uint32_t b_len = (branch_b_len >= 2u) ? 2u : 1u;
     const uint32_t replay_n = 1u + b_len;
@@ -2280,38 +2360,40 @@ Qwen4Model::TreeSelfTestResult Qwen4Model::self_test_two_branch_tree() {
         tm2.branch_b_idx     = 3;
         tm2.branch_b_len     = 2;
 
-        reset_state();
-        forward_verify_batch(tree2_toks, 5u, 0u, true, LogitMode::All, du, dt,
-                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &tm2);
         std::vector<float> lt2(cfg_.vocab_size);
-        check_cuda_m(cudaMemcpyAsync(lt2.data(), d_batch_logits_ + static_cast<size_t>(4) * cfg_.vocab_size,
-                                     cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree2 D2H b2");
-        check_cuda_m(cudaStreamSynchronize(stream_), "sttree2 sync b2");
-
-        restore_snapshot_tree_branch_b(3u, 2u, 0u);
-        forward_verify_batch(next_tok, 1u, 3u, false, LogitMode::All, du, dt);
         std::vector<float> ltn2(cfg_.vocab_size);
-        check_cuda_m(cudaMemcpyAsync(ltn2.data(), d_batch_logits_,
-                                     cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree2 D2H n2");
-        check_cuda_m(cudaStreamSynchronize(stream_), "sttree2 sync n2");
-
-        reset_state();
-        forward_verify_batch(lin2b_toks, 3u, 0u, true, LogitMode::All, du, dt);
         std::vector<float> ll2(cfg_.vocab_size);
-        check_cuda_m(cudaMemcpyAsync(ll2.data(), d_batch_logits_ + static_cast<size_t>(2) * cfg_.vocab_size,
-                                     cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree2 D2H l2");
-        check_cuda_m(cudaStreamSynchronize(stream_), "sttree2 sync l2");
-
-        reset_state();
-        forward_verify_batch(lin2n_toks, 4u, 0u, false, LogitMode::All, du, dt);
         std::vector<float> lln2(cfg_.vocab_size);
-        check_cuda_m(cudaMemcpyAsync(lln2.data(), d_batch_logits_ + static_cast<size_t>(3) * cfg_.vocab_size,
-                                     cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree2 D2H ln2");
-        check_cuda_m(cudaStreamSynchronize(stream_), "sttree2 sync ln2");
+        for (int iter = 0; iter < 3; ++iter) {
+            reset_state();
+            forward_verify_batch(tree2_toks, 5u, 0u, true, LogitMode::All, du, dt,
+                                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &tm2);
+            check_cuda_m(cudaMemcpyAsync(lt2.data(), d_batch_logits_ + static_cast<size_t>(4) * cfg_.vocab_size,
+                                         cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree2 D2H b2");
+            check_cuda_m(cudaStreamSynchronize(stream_), "sttree2 sync b2");
 
-        for (size_t i = 0; i < cfg_.vocab_size; ++i) {
-            max_logit_err_b2 = std::max(max_logit_err_b2, std::fabs(lt2[i] - ll2[i]));
-            max_next_err_b2  = std::max(max_next_err_b2,  std::fabs(ltn2[i] - lln2[i]));
+            restore_snapshot_tree_branch_b(3u, 2u, 0u);
+            forward_verify_batch(next_tok, 1u, 3u, false, LogitMode::All, du, dt);
+            check_cuda_m(cudaMemcpyAsync(ltn2.data(), d_batch_logits_,
+                                         cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree2 D2H n2");
+            check_cuda_m(cudaStreamSynchronize(stream_), "sttree2 sync n2");
+
+            reset_state();
+            forward_verify_batch(lin2b_toks, 3u, 0u, true, LogitMode::All, du, dt);
+            check_cuda_m(cudaMemcpyAsync(ll2.data(), d_batch_logits_ + static_cast<size_t>(2) * cfg_.vocab_size,
+                                         cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree2 D2H l2");
+            check_cuda_m(cudaStreamSynchronize(stream_), "sttree2 sync l2");
+
+            reset_state();
+            forward_verify_batch(lin2n_toks, 4u, 0u, false, LogitMode::All, du, dt);
+            check_cuda_m(cudaMemcpyAsync(lln2.data(), d_batch_logits_ + static_cast<size_t>(3) * cfg_.vocab_size,
+                                         cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream_), "sttree2 D2H ln2");
+            check_cuda_m(cudaStreamSynchronize(stream_), "sttree2 sync ln2");
+
+            for (size_t i = 0; i < cfg_.vocab_size; ++i) {
+                max_logit_err_b2 = std::max(max_logit_err_b2, std::fabs(lt2[i] - ll2[i]));
+                max_next_err_b2  = std::max(max_next_err_b2,  std::fabs(ltn2[i] - lln2[i]));
+            }
         }
     }
     reset_state();
@@ -2488,6 +2570,7 @@ void Qwen4Model::forward_verify_batch(
         if (l == 1u && snap_split_pending) {
             check_cuda_m(cudaStreamWaitEvent(stream_, snap_done_event_, 0), "wait snap_done");
             snap_split_pending = false;
+            snap_in_flight_    = false;
         }
 
         // Layer-1 PLE (each token t uses its own pinned slot h_ple_embd_pinned_ + t*H)
@@ -2764,6 +2847,7 @@ void Qwen4Model::forward_verify_batch(
                 cudaMemcpyDeviceToDevice, snap_stream_
             ), "save dn_layers_1_29");
             check_cuda_m(cudaEventRecord(snap_done_event_, snap_stream_), "record snap_done");
+            snap_in_flight_ = true;
         }
 
         auto emit_shexp = [&]() {

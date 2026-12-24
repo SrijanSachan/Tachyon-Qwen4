@@ -255,7 +255,15 @@ public:
     }
     [[nodiscard]] bool q8_dp4a_enabled() const noexcept { return q8_dp4a_enabled_; }
     void set_kv_format(bool use_k8v4, uint32_t hot_max_mib, uint32_t hot_min_free_mib);
+    bool reconfigure_kv(
+        uint32_t     new_max_seq_len,
+        bool         use_k8v4,
+        uint32_t     hot_max_mib,
+        uint32_t     hot_min_free_mib,
+        std::string* out_error = nullptr
+    );
     [[nodiscard]] bool is_k8v4_kv() const noexcept { return cfg_.kv_mode == KvCacheMode::K8V4; }
+    [[nodiscard]] uint32_t max_seq_len() const noexcept { return cfg_.max_seq_len; }
     [[nodiscard]] double qsa_kv_vram_mib() const noexcept { return static_cast<double>(qsa_kv_bytes_) / (1024.0 * 1024.0); }
 
     // Strike #1 / E3.5: Static all-40-layer VRAM Hot-Expert Cache (blk.0..23 IQ3_S + blk.24..39 IQ4_XS)
@@ -450,6 +458,7 @@ private:
     cudaStream_t       snap_stream_       = nullptr;
     cudaEvent_t        snap_start_event_  = nullptr;
     cudaEvent_t        snap_done_event_   = nullptr;
+    bool               snap_in_flight_    = false;
     size_t             dn_layer0_bytes_   = 0u;
 
     uint32_t                 ple_layer_idx_  = 1;

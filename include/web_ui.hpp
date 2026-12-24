@@ -191,6 +191,14 @@ inline constexpr const char kWebUiHtml[] = R"QWEN4_UI(<!DOCTYPE html>
       </div>
 
       <div>
+        <div class="slider-row" style="margin-bottom:4px">
+          <div class="slider-head"><span>Context Window</span><b id="valCtx">8K · 160 MiB</b></div>
+          <input type="range" id="rngCtx" min="0" max="4" step="1" value="0" />
+        </div>
+        <div class="hint" id="ctxHint">8K–32K support FP16 or k8v4. 64K–128K auto-switch to k8v4 on 6 GB VRAM (128K uses 0 HotCache experts).</div>
+      </div>
+
+      <div>
         <div class="sec-title">Reasoning Effort</div>
         <div class="seg seg-3">
           <button data-eff="off">Off</button>
@@ -264,6 +272,15 @@ function toast(msg) {
   window.__toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
 }
 
+const CTX_STEPS = [8192, 16384, 32768, 65536, 131072];
+function ctxLabel(ctx, isK8) {
+  const k = Math.round(ctx / 1024);
+  if (ctx >= 131072) return `${k}K (k8v4, 0 hot)`;
+  if (ctx > 32768 || isK8) return `${k}K (k8v4)`;
+  const mib = Math.round(k * 20);
+  return `${k}K · ${mib} MiB`;
+}
+
 function updateHud(s) {
   if (!s) return;
   $("bDrafter").textContent = s.drafter || "DFlash2";
@@ -282,6 +299,9 @@ function updateHud(s) {
   const used = s.ctx_used || 0, max = s.ctx_max || 8192;
   $("bCtx").textContent = `${used}/${max}`;
   $("ctxFill").style.width = Math.min(100, (100 * used / Math.max(1, max))).toFixed(1) + "%";
+  const idx = CTX_STEPS.indexOf(max);
+  if (idx >= 0 && document.activeElement !== $("rngCtx")) $("rngCtx").value = String(idx);
+  $("valCtx").textContent = ctxLabel(max, isK8);
   if (typeof s.tree === "boolean") $("chkTree").checked = s.tree;
   if (typeof s.turbo === "boolean") $("chkTurbo").checked = s.turbo;
 }
@@ -361,8 +381,27 @@ async function control(payload, msgOk) {
 
 $("toggleSide").onclick = () => $("sidebar").classList.toggle("collapsed");
 $("newChatBtn").onclick = () => control({ action: "reset" }, () => "Started new chat (ctx=0)");
-$("kvFp16").onclick = () => control({ action: "set", kv_format: "fp16" }, j => `Switched to FP16 Lossless (HotCache ${j.hot_experts} exps, ${j.vram_free_gib.toFixed(2)} GiB free)`);
-$("kvK8v4").onclick = () => control({ action: "set", kv_format: "k8v4" }, j => `Switched to k8v4 Quantized (HotCache ${j.hot_experts} exps, ${j.vram_free_gib.toFixed(2)} GiB free)`);
+$("kvFp16").onclick = () => control({ action: "set", kv_format: "fp16" }, j => {
+  if (j.error) return j.error;
+  return j.auto_ctx_cap
+    ? `Switched to FP16 (capped ctx to ${j.auto_ctx_cap/1024}K for 6 GB VRAM)`
+    : `Switched to FP16 Lossless (HotCache ${j.hot_experts} exps, ${j.vram_free_gib.toFixed(2)} GiB free)`;
+});
+$("kvK8v4").onclick = () => control({ action: "set", kv_format: "k8v4" }, j => j.error ? j.error : `Switched to k8v4 Quantized (HotCache ${j.hot_experts} exps, ${j.vram_free_gib.toFixed(2)} GiB free)`);
+$("rngCtx").oninput = e => {
+  const ctx = CTX_STEPS[parseInt(e.target.value, 10)] || 8192;
+  const isK8 = $("kvK8v4").classList.contains("active") || ctx > 32768;
+  $("valCtx").textContent = ctxLabel(ctx, isK8);
+};
+$("rngCtx").onchange = e => {
+  const ctx = CTX_STEPS[parseInt(e.target.value, 10)] || 8192;
+  $("valCtx").textContent = "Reallocating KV...";
+  control({ action: "set", ctx_max: ctx }, j => {
+    if (j.error) return j.error;
+    const base = `Context set to ${Math.round(j.ctx_max/1024)}K (${(j.kv_format||"fp16").toUpperCase()}, ${j.hot_experts} hot, ${j.vram_free_gib.toFixed(2)} GiB free)`;
+    return j.auto_k8v4 ? `${base} — auto-switched to k8v4` : base;
+  });
+};
 $("chkTree").onchange = e => control({ action: "set", tree: e.target.checked }, () => `2-Branch Tree: ${e.target.checked ? "ON" : "OFF"}`);
 $("chkTurbo").onchange = e => control({ action: "set", turbo: e.target.checked }, () => `Turbo TailSkip-M1: ${e.target.checked ? "ON" : "OFF"}`);
 $("saveHotBtn").onclick = () => control({ action: "savehot" }, j => j.ok ? `Saved HotCache profile (${j.hot_experts} exps)` : "Failed to save HotCache profile");
@@ -458,6 +497,17 @@ async function sendMessage() {
         reasoning_effort: effort
       })
     });
+    if (!resp.ok) {
+      let errMsg = `HTTP ${resp.status}`;
+      try {
+        const ej = await resp.json();
+        if (ej && ej.error) errMsg = ej.error.message || (typeof ej.error === "string" ? ej.error : errMsg);
+      } catch {}
+      history.pop();
+      mdEl.innerHTML = `<p style="color:#f87171">${escHtml(errMsg)}</p>`;
+      toast(errMsg);
+      return;
+    }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";

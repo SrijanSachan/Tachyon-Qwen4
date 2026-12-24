@@ -331,7 +331,7 @@ qwen4::MoESchedMode probe_hardware_roofline(
             sweep_l1_ms = std::chrono::duration<double, std::milli>(l1 - l0).count() / kSweeps;
 
             if (requested_mode == qwen4::MoESchedMode::Auto) {
-                selected_sched = (sweep_diff < 1e-9 && sweep_l1_ms < sweep_row_ms)
+                selected_sched = (sweep_diff < 1e-9 && sweep_l1_ms < sweep_row_ms * 0.95)
                                      ? qwen4::MoESchedMode::L1Fused
                                      : qwen4::MoESchedMode::RowTiled;
             } else {
@@ -879,15 +879,21 @@ static void run_chat_turn(
         pending_unclosed_think = false;
         auto prompt_ids = tokenizer.encode_chat_prompt(user_text);
         append_off_think(prompt_ids);
+        if (prompt_ids.size() + 16u > model.config().max_seq_len) {
+            std::printf("\n[Chat] Context full (%zu / %u tokens). Run /clear or /ctx 16384+ to expand.\n",
+                        prompt_ids.size(), model.config().max_seq_len);
+            return false;
+        }
         cur_tok = model.prefill_with_mtp(prompt_ids, sampler, chat_pos, &prefill_ms);
         std::printf("\n[Prefill: %zu tok (ctx=%u/%u) | %.1f ms | %s K<=%u]\nAssistant> ",
                     prompt_ids.size(), chat_pos, model.config().max_seq_len, prefill_ms,
                     model.spec_config().use_reflex_bandit ? "ReflexBandit" : "Adapt+Suf", draft_k);
         std::fflush(stdout);
+        return true;
     };
 
     if (chat_pos == 0u) {
-        do_fresh_turn();
+        if (!do_fresh_turn()) return;
     } else {
         std::vector<int32_t> delta;
         if (pending_turn_end_tok >= 0) {
@@ -905,19 +911,16 @@ static void run_chat_turn(
         delta.insert(delta.end(), turn_ids.begin(), turn_ids.end());
         append_off_think(delta);
 
-        if (chat_pos + delta.size() + 256u >= model.config().max_seq_len) {
-            std::printf("\n[Context] Approaching max_seq_len — resetting conversation cleanly.\n");
-            model.reset_state();
-            chat_pos             = 0u;
-            pending_turn_end_tok = -1;
-            do_fresh_turn();
-        } else {
-            cur_tok = model.continue_prefill_with_mtp(delta, chat_pos, sampler, &prefill_ms);
-            std::printf("\n[Prefill: +%zu delta tok (ctx=%u/%u) | %.1f ms | %s K<=%u]\nAssistant> ",
-                        delta.size(), chat_pos, model.config().max_seq_len, prefill_ms,
-                        model.spec_config().use_reflex_bandit ? "ReflexBandit" : "Adapt+Suf", draft_k);
-            std::fflush(stdout);
+        if (chat_pos + delta.size() + 16u > model.config().max_seq_len) {
+            std::printf("\n[Chat] Context full (%zu / %u tokens). Run /clear or /ctx 16384+ to expand.\n",
+                        static_cast<size_t>(chat_pos) + delta.size(), model.config().max_seq_len);
+            return;
         }
+        cur_tok = model.continue_prefill_with_mtp(delta, chat_pos, sampler, &prefill_ms);
+        std::printf("\n[Prefill: +%zu delta tok (ctx=%u/%u) | %.1f ms | %s K<=%u]\nAssistant> ",
+                    delta.size(), chat_pos, model.config().max_seq_len, prefill_ms,
+                    model.spec_config().use_reflex_bandit ? "ReflexBandit" : "Adapt+Suf", draft_k);
+        std::fflush(stdout);
     }
 
     auto is_stop = [&](int32_t tid) {
@@ -1063,12 +1066,13 @@ int main(int argc, char** argv) {
         uint32_t    spin_us          = 600u;
         bool        use_large_pages  = false;
         double      large_pages_gib  = 9.5;
-        qwen4::MoESchedMode moe_sched = qwen4::MoESchedMode::Auto;
+        qwen4::MoESchedMode moe_sched = qwen4::MoESchedMode::RowTiled;
         bool        test_dflash2     = false;
         bool        use_dflash2      = false;
         bool        drafter_explicit = false;
         std::string serve_host       = "127.0.0.1";
         int         serve_port       = 8080;
+        std::string cors_origin;
         qwen4::KvCacheMode kv_mode   = qwen4::KvCacheMode::FP16;
         uint32_t    max_seq_len      = 8192u;
         std::string dflash2_path     = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
@@ -1078,7 +1082,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--help" || arg == "-h") {
-                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--serve] [--host ADDR] [--port N] [--no-selftest] [--no-dp4a] [--spin-us N] [--moe-sched auto|l1|row] [--large-pages] [--large-pages-gib F] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
+                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--serve] [--host ADDR] [--port N] [--cors-origin ORIGIN] [--no-selftest] [--no-dp4a] [--spin-us N] [--moe-sched auto|l1|row] [--large-pages] [--large-pages-gib F] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
                 return 0;
             } else if (arg == "--bench") {
                 run_bench = true;
@@ -1104,6 +1108,8 @@ int main(int argc, char** argv) {
                 serve_host = argv[++i];
             } else if (arg == "--port" && i + 1 < argc) {
                 serve_port = std::clamp(std::atoi(argv[++i]), 1, 65535);
+            } else if (arg == "--cors-origin" && i + 1 < argc) {
+                cors_origin = argv[++i];
             } else if (arg == "--test-dflash2") {
                 test_dflash2 = true;
             } else if (arg == "--drafter" && i + 1 < argc) {
@@ -1117,10 +1123,16 @@ int main(int argc, char** argv) {
                 dflash2_path = argv[++i];
             } else if (arg == "--ctx" && i + 1 < argc) {
                 const long val = std::strtol(argv[++i], nullptr, 10);
-                max_seq_len = static_cast<uint32_t>(std::clamp<long>(val, 512L, 32768L));
+                max_seq_len = static_cast<uint32_t>(std::clamp<long>(val, 2048L, 131072L));
+                max_seq_len = (max_seq_len / 256u) * 256u;
             } else if (arg.rfind("--", 0) != 0) {
                 shard1 = std::filesystem::path(arg);
             }
+        }
+
+        if (max_seq_len > 32768u && kv_mode == qwen4::KvCacheMode::FP16) {
+            kv_mode = qwen4::KvCacheMode::K8V4;
+            std::printf("[Engine] --ctx %u exceeds 32K FP16 limit on 6 GB VRAM -> auto-enabled --kv k8v4\n", max_seq_len);
         }
 
         if (!drafter_explicit && !test_dflash2 && std::filesystem::exists(dflash2_path)) {
@@ -1700,6 +1712,7 @@ int main(int argc, char** argv) {
                 qwen4::HttpServerConfig scfg{};
                 scfg.host           = serve_host;
                 scfg.port           = serve_port;
+                scfg.cors_origin    = cors_origin;
                 scfg.default_max_k  = best_k;
                 scfg.hot_budget_mib = hot_budget_mib;
                 scfg.hot_min_free   = use_dflash2 ? 1120u : 940u;
@@ -1736,7 +1749,30 @@ int main(int argc, char** argv) {
 
                 if (line.front() == '/') {
                     if (line == "/help") {
-                        std::printf("[Commands] /effort [off|low|high] | /kv [fp16|k8v4] | /maxtok <N> | /bandit | /tree | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                        std::printf("[Commands] /effort [off|low|high] | /kv [fp16|k8v4] | /ctx <8192|16384|32768|65536|131072> | /maxtok <N> | /bandit | /tree | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                    } else if (line == "/ctx") {
+                        std::printf("[Context] Current: %u / %u (%s, %.1f MiB | use /ctx 8192|16384|32768|65536|131072)\n",
+                                    chat_pos, model.max_seq_len(),
+                                    model.is_k8v4_kv() ? "k8v4" : "fp16",
+                                    model.qsa_kv_vram_mib());
+                    } else if (line.rfind("/ctx ", 0) == 0) {
+                        const long val = std::strtol(line.c_str() + 5, nullptr, 10);
+                        uint32_t new_ctx = static_cast<uint32_t>(std::clamp<long>(val, 2048L, 131072L));
+                        new_ctx = (new_ctx / 256u) * 256u;
+                        bool want_k8 = model.is_k8v4_kv();
+                        if (new_ctx > 32768u && !want_k8) {
+                            want_k8 = true;
+                            std::printf("[Context] %u exceeds 32K FP16 limit -> auto-switching to k8v4\n", new_ctx);
+                        }
+                        const uint32_t sw_min_free = use_dflash2 ? 1120u : 940u;
+                        std::string err_msg;
+                        if (model.reconfigure_kv(new_ctx, want_k8, hot_budget_mib, sw_min_free, &err_msg)) {
+                            chat_pos               = 0u;
+                            pending_turn_end_tok   = -1;
+                            pending_unclosed_think = false;
+                        } else {
+                            std::printf("[Context] Failed: %s\n", err_msg.c_str());
+                        }
                     } else if (line == "/kv") {
                         std::printf("[QSA KV] Current format: %s (%.1f MiB | use /kv fp16 or /kv k8v4)\n",
                                     model.is_k8v4_kv() ? "k8v4" : "fp16", model.qsa_kv_vram_mib());

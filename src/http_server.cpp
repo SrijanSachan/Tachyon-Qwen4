@@ -17,10 +17,42 @@ namespace {
 
 using json = nlohmann::json;
 
-void add_cors_headers(httplib::Response& res) {
-    res.set_header("Access-Control-Allow-Origin", "*");
+bool is_loopback_origin(const std::string& origin) noexcept {
+    static const char* kPrefixes[] = {
+        "http://127.0.0.1",
+        "http://localhost",
+        "http://[::1]"
+    };
+    for (const char* pfx : kPrefixes) {
+        const size_t plen = std::char_traits<char>::length(pfx);
+        if (origin.size() < plen || origin.compare(0, plen, pfx) != 0) continue;
+        if (origin.size() == plen) return true;
+        if (origin[plen] == ':' && origin.size() > plen + 1u) {
+            bool all_digits = true;
+            for (size_t i = plen + 1u; i < origin.size(); ++i) {
+                if (origin[i] < '0' || origin[i] > '9') { all_digits = false; break; }
+            }
+            if (all_digits) return true;
+        }
+    }
+    return false;
+}
+
+void apply_cors_headers(
+    const httplib::Request& req, httplib::Response& res, const std::string& allowed_override
+) {
     res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (allowed_override == "*") {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        return;
+    }
+    const std::string origin = req.get_header_value("Origin");
+    if (origin.empty()) return;
+    if ((!allowed_override.empty() && origin == allowed_override) || is_loopback_origin(origin)) {
+        res.set_header("Access-Control-Allow-Origin", origin);
+        res.set_header("Vary", "Origin");
+    }
 }
 
 // Returns the length of the longest valid UTF-8 prefix of s (leaves incomplete trailing bytes buffered).
@@ -130,18 +162,18 @@ std::string HttpServer::format_chatml_prompt(
 bool HttpServer::run() {
     httplib::Server svr;
 
-    svr.Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) {
-        add_cors_headers(res);
+    svr.Options(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_cors_headers(req, res, cfg_.cors_origin);
         res.status = 204;
     });
 
-    svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
-        add_cors_headers(res);
+    svr.Get("/", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_cors_headers(req, res, cfg_.cors_origin);
         res.set_content(kWebUiHtml, "text/html; charset=utf-8");
     });
 
-    svr.Get("/v1/models", [](const httplib::Request&, httplib::Response& res) {
-        add_cors_headers(res);
+    svr.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_cors_headers(req, res, cfg_.cors_origin);
         json resp;
         resp["object"] = "list";
         resp["data"]   = json::array({
@@ -155,20 +187,20 @@ bool HttpServer::run() {
         res.set_content(resp.dump(), "application/json");
     });
 
-    svr.Get("/v1/stats", [this](const httplib::Request&, httplib::Response& res) {
-        add_cors_headers(res);
+    svr.Get("/v1/stats", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_cors_headers(req, res, cfg_.cors_origin);
         std::lock_guard<std::mutex> lock(engine_mtx_);
         res.set_content(build_stats_json_locked(), "application/json");
     });
 
-    svr.Post("/v1/stop", [this](const httplib::Request&, httplib::Response& res) {
-        add_cors_headers(res);
+    svr.Post("/v1/stop", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_cors_headers(req, res, cfg_.cors_origin);
         cancel_requested_.store(true);
         res.set_content(R"({"ok":true})", "application/json");
     });
 
     svr.Post("/v1/control", [this](const httplib::Request& req, httplib::Response& res) {
-        add_cors_headers(res);
+        apply_cors_headers(req, res, cfg_.cors_origin);
         json body;
         try {
             body = json::parse(req.body);
@@ -180,7 +212,9 @@ bool HttpServer::run() {
 
         std::lock_guard<std::mutex> lock(engine_mtx_);
         const std::string action = body.value("action", "");
-        bool state_reset = false;
+        bool state_reset   = false;
+        bool auto_k8v4     = false;
+        uint32_t auto_ctx_cap = 0u;
 
         if (action == "reset") {
             reset_resident_state_locked();
@@ -201,16 +235,45 @@ bool HttpServer::run() {
             if (body.contains("tree") && body["tree"].is_boolean()) {
                 model_.set_tree_spec_enabled(body["tree"].get<bool>());
             }
-            if (body.contains("kv_format") && body["kv_format"].is_string()) {
+            bool want_reconf = false;
+            bool want_k8v4   = model_.is_k8v4_kv();
+            uint32_t want_ctx = model_.max_seq_len();
+
+            const bool has_kv  = body.contains("kv_format") && body["kv_format"].is_string();
+            const bool has_ctx = body.contains("ctx_max") && body["ctx_max"].is_number_integer();
+
+            if (has_kv) {
                 const std::string kv = body["kv_format"].get<std::string>();
-                const bool want_k8v4 = (kv == "k8v4" || kv == "K8V4");
-                if (want_k8v4 != model_.is_k8v4_kv()) {
-                    model_.set_kv_format(want_k8v4, cfg_.hot_budget_mib, cfg_.hot_min_free);
-                    resident_tokens_.clear();
-                    resident_pos_       = 0u;
-                    has_resident_state_ = false;
-                    state_reset         = true;
+                want_k8v4   = (kv == "k8v4" || kv == "K8V4");
+                want_reconf = true;
+            }
+            if (has_ctx) {
+                const int64_t cv = body["ctx_max"].get<int64_t>();
+                if (cv == 8192 || cv == 16384 || cv == 32768 || cv == 65536 || cv == 131072) {
+                    want_ctx    = static_cast<uint32_t>(cv);
+                    want_reconf = true;
                 }
+            }
+            if (want_ctx > 32768u && !want_k8v4) {
+                if (has_kv && !has_ctx) {
+                    want_ctx     = 32768u;
+                    auto_ctx_cap = 32768u;
+                } else {
+                    want_k8v4 = true;
+                    auto_k8v4 = true;
+                }
+            }
+            if (want_reconf && (want_k8v4 != model_.is_k8v4_kv() || want_ctx != model_.max_seq_len())) {
+                std::string err_msg;
+                if (!model_.reconfigure_kv(want_ctx, want_k8v4, cfg_.hot_budget_mib, cfg_.hot_min_free, &err_msg)) {
+                    res.status = 400;
+                    res.set_content(json{{"error", err_msg}}.dump(), "application/json");
+                    return;
+                }
+                resident_tokens_.clear();
+                resident_pos_       = 0u;
+                has_resident_state_ = false;
+                state_reset         = true;
             }
         } else {
             res.status = 400;
@@ -221,11 +284,13 @@ bool HttpServer::run() {
         json out = json::parse(build_stats_json_locked());
         out["ok"]          = true;
         out["state_reset"] = state_reset;
+        if (auto_k8v4)         out["auto_k8v4"]    = true;
+        if (auto_ctx_cap > 0u) out["auto_ctx_cap"] = auto_ctx_cap;
         res.set_content(out.dump(), "application/json");
     });
 
     svr.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
-        add_cors_headers(res);
+        apply_cors_headers(req, res, cfg_.cors_origin);
         json body;
         try {
             body = json::parse(req.body);
@@ -281,6 +346,30 @@ bool HttpServer::run() {
             full_prompt_ids.insert(full_prompt_ids.end(), cfg_.nl2_ids.begin(), cfg_.nl2_ids.end());
         }
 
+        // Strict prompt-length validation & safe max_tokens clamping (prevents KV OOB & unsigned underflow)
+        constexpr size_t kMinGenerationHeadroom = 16u;
+        uint32_t safe_max_tokens = max_tokens;
+        {
+            std::lock_guard<std::mutex> lock(engine_mtx_);
+            const size_t ctx_max = model_.max_seq_len();
+            if (full_prompt_ids.size() + kMinGenerationHeadroom > ctx_max) {
+                res.status = 400;
+                json err = {
+                    {"error", {
+                        {"message", "Prompt length (" + std::to_string(full_prompt_ids.size()) +
+                                    " tokens) exceeds active context window (" + std::to_string(ctx_max) +
+                                    " tokens). Increase Context Window or start a New Chat."},
+                        {"type", "invalid_request_error"},
+                        {"code", "context_length_exceeded"}
+                    }}
+                };
+                res.set_content(err.dump(), "application/json");
+                return;
+            }
+            const size_t avail = (ctx_max > full_prompt_ids.size() + 8u) ? (ctx_max - full_prompt_ids.size() - 8u) : 1u;
+            safe_max_tokens    = static_cast<uint32_t>(std::min<size_t>(max_tokens, avail));
+        }
+
         const std::string req_id = "chatcmpl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
 
@@ -315,7 +404,7 @@ bool HttpServer::run() {
 
             res.set_chunked_content_provider(
                 "text/event-stream; charset=utf-8",
-                [this, full_prompt_ids, sampler, max_tokens, effort_off, effort_low,
+                [this, full_prompt_ids, sampler, max_tokens = safe_max_tokens, effort_off, effort_low,
                  req_id, created_ts, make_chunk, is_stop](size_t, httplib::DataSink& sink) -> bool {
                     std::lock_guard<std::mutex> lock(engine_mtx_);
                     cancel_requested_.store(false);
@@ -447,7 +536,7 @@ bool HttpServer::run() {
                             finish_r = "stop";
                             break;
                         }
-                        if (resident_pos_ + draft_k + 4u >= max_seq) {
+                        if (resident_pos_ + kMaxVerifyBatch >= max_seq) {
                             finish_r = "length";
                             break;
                         }
@@ -568,16 +657,16 @@ bool HttpServer::run() {
 
         auto append_tok = [&](int32_t tid) -> bool {
             if (is_stop(tid)) { finish_r = "stop"; return false; }
-            if (cfg_.think_open_id >= 0 && tid == cfg_.think_open_id) { in_think = true; ++gen_count; return gen_count < max_tokens; }
-            if (cfg_.think_close_id >= 0 && tid == cfg_.think_close_id) { in_think = false; ++gen_count; return gen_count < max_tokens; }
+            if (cfg_.think_open_id >= 0 && tid == cfg_.think_open_id) { in_think = true; ++gen_count; return gen_count < safe_max_tokens; }
+            if (cfg_.think_close_id >= 0 && tid == cfg_.think_close_id) { in_think = false; ++gen_count; return gen_count < safe_max_tokens; }
             if (in_think) reasoning_out += tokenizer_.decode_token(tid);
             else          content_out   += tokenizer_.decode_token(tid);
             ++gen_count;
-            return gen_count < max_tokens;
+            return gen_count < safe_max_tokens;
         };
 
         bool keep = append_tok(cur_tok);
-        while (keep && !cancel_requested_.load() && resident_pos_ + draft_k + 4u < model_.config().max_seq_len) {
+        while (keep && !cancel_requested_.load() && resident_pos_ + kMaxVerifyBatch < model_.max_seq_len()) {
             const auto sr = model_.speculative_decode_step(cur_tok, resident_pos_, draft_k, sampler, &cfg_.stop_tokens);
             gen_ms += sr.total_ms;
             for (int32_t tid : sr.emitted_tokens) {
