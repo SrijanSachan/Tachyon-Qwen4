@@ -2008,6 +2008,164 @@ __global__ void topk_stage2_kernel(
     }
 }
 
+// Strike E3.6: Batched 2-stage GPU top-k (Stage 1: grid=(64, N), 16 KiB shared slice, zero global re-reads)
+constexpr uint32_t kTopKBatchSlices = 64u;
+constexpr uint32_t kTopKBatchMaxChunk = 4096u;
+
+__global__ void topk_batch_stage1_kernel(
+    const float* __restrict__ d_logits,
+    uint32_t                  vocab_size,
+    uint32_t                  k,
+    float*       __restrict__ d_stage_vals,
+    int32_t*     __restrict__ d_stage_ids
+) {
+    __shared__ float   s_val[kTopKBatchMaxChunk];
+    __shared__ float   s_wval[8];
+    __shared__ int32_t s_wloc[8];
+
+    const uint32_t slice = blockIdx.x;
+    const uint32_t row   = blockIdx.y;
+    const uint32_t chunk = (vocab_size + kTopKBatchSlices - 1u) / kTopKBatchSlices;
+    const uint32_t start = slice * chunk;
+    const uint32_t end   = (start + chunk < vocab_size) ? (start + chunk) : vocab_size;
+    const uint32_t len   = (end > start) ? (end - start) : 0u;
+
+    const float* row_logits = d_logits + static_cast<size_t>(row) * vocab_size;
+    for (uint32_t off = threadIdx.x; off < chunk; off += 256u) {
+        s_val[off] = (off < len) ? __ldg(row_logits + start + off) : -FLT_MAX;
+    }
+    __syncthreads();
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const size_t   out_base = (static_cast<size_t>(row) * kTopKBatchSlices + slice) * k;
+
+    for (uint32_t iter = 0u; iter < k; ++iter) {
+        float   best_v   = -FLT_MAX;
+        int32_t best_loc = -1;
+
+        for (uint32_t off = threadIdx.x; off < chunk; off += 256u) {
+            const float v = s_val[off];
+            if (v > best_v || (v == best_v && (best_loc < 0 || static_cast<int32_t>(off) < best_loc))) {
+                best_v   = v;
+                best_loc = static_cast<int32_t>(off);
+            }
+        }
+
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float   ov   = __shfl_down_sync(0xFFFFFFFFu, best_v, offset);
+            const int32_t oloc = __shfl_down_sync(0xFFFFFFFFu, best_loc, offset);
+            if (ov > best_v || (ov == best_v && oloc >= 0 && (best_loc < 0 || oloc < best_loc))) {
+                best_v   = ov;
+                best_loc = oloc;
+            }
+        }
+
+        if (lane == 0u) {
+            s_wval[warp] = best_v;
+            s_wloc[warp] = best_loc;
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0u) {
+            float   wv   = s_wval[0];
+            int32_t wloc = s_wloc[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_wval[w] > wv || (s_wval[w] == wv && s_wloc[w] >= 0 && (wloc < 0 || s_wloc[w] < wloc))) {
+                    wv   = s_wval[w];
+                    wloc = s_wloc[w];
+                }
+            }
+            const bool valid = (wloc >= 0 && static_cast<uint32_t>(wloc) < len && wv > -FLT_MAX);
+            d_stage_vals[out_base + iter] = valid ? wv : -FLT_MAX;
+            d_stage_ids[out_base + iter]  = valid ? static_cast<int32_t>(start + static_cast<uint32_t>(wloc)) : -1;
+            if (valid) {
+                s_val[wloc] = -FLT_MAX;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void topk_batch_stage2_kernel(
+    float*   __restrict__ d_stage_vals,
+    int32_t* __restrict__ d_stage_ids,
+    uint32_t              n_cand,
+    uint32_t              k,
+    float*   __restrict__ d_out_vals,
+    int32_t* __restrict__ d_out_ids
+) {
+    __shared__ float   s_wval[8];
+    __shared__ int32_t s_wpos[8];
+    __shared__ int32_t s_wid[8];
+
+    const uint32_t row = blockIdx.y;
+    float*   sv = d_stage_vals + static_cast<size_t>(row) * n_cand;
+    int32_t* si = d_stage_ids  + static_cast<size_t>(row) * n_cand;
+    float*   ov_out = d_out_vals + static_cast<size_t>(row) * k;
+    int32_t* oi_out = d_out_ids  + static_cast<size_t>(row) * k;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    for (uint32_t iter = 0u; iter < k; ++iter) {
+        float   best_v   = -FLT_MAX;
+        int32_t best_pos = -1;
+        int32_t best_id  = -1;
+
+        for (uint32_t p = threadIdx.x; p < n_cand; p += blockDim.x) {
+            const int32_t id = si[p];
+            if (id < 0) continue;
+            const float v = sv[p];
+            if (v > best_v || (v == best_v && (best_id < 0 || id < best_id))) {
+                best_v   = v;
+                best_pos = static_cast<int32_t>(p);
+                best_id  = id;
+            }
+        }
+
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float   ov   = __shfl_down_sync(0xFFFFFFFFu, best_v, offset);
+            const int32_t opos = __shfl_down_sync(0xFFFFFFFFu, best_pos, offset);
+            const int32_t oid  = __shfl_down_sync(0xFFFFFFFFu, best_id, offset);
+            if (ov > best_v || (ov == best_v && oid >= 0 && (best_id < 0 || oid < best_id))) {
+                best_v   = ov;
+                best_pos = opos;
+                best_id  = oid;
+            }
+        }
+
+        if (lane == 0u) {
+            s_wval[warp] = best_v;
+            s_wpos[warp] = best_pos;
+            s_wid[warp]  = best_id;
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0u) {
+            float   wv   = s_wval[0];
+            int32_t wpos = s_wpos[0];
+            int32_t wid  = s_wid[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_wval[w] > wv || (s_wval[w] == wv && s_wid[w] >= 0 && (wid < 0 || s_wid[w] < wid))) {
+                    wv   = s_wval[w];
+                    wpos = s_wpos[w];
+                    wid  = s_wid[w];
+                }
+            }
+            ov_out[iter] = wv;
+            oi_out[iter] = wid;
+            if (wpos >= 0) {
+                sv[wpos] = -FLT_MAX;
+                si[wpos] = -1;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace
 
 // ---------- Public Host Launchers ----------
@@ -2242,6 +2400,33 @@ void gpu_topk_logits(
     const uint32_t n_blocks = (vocab_size + 1023u) / 1024u;
     topk_stage1_kernel<<<n_blocks, 256, 0, stream>>>(d_logits, vocab_size, kk, d_stage_vals, d_stage_ids);
     topk_stage2_kernel<<<1, 256, 0, stream>>>(d_stage_vals, d_stage_ids, n_blocks * kk, kk, d_out_vals, d_out_ids);
+}
+
+void gpu_topk_logits_batch(
+    const float* d_logits, uint32_t batch_n, uint32_t vocab_size, uint32_t k,
+    float* d_stage_vals, int32_t* d_stage_ids,
+    float* d_out_vals, int32_t* d_out_ids, cudaStream_t stream
+) {
+    if (batch_n == 0u || vocab_size == 0u) return;
+    const uint32_t kk    = (k > kMaxGpuTopK) ? kMaxGpuTopK : (k == 0u ? 1u : k);
+    const uint32_t chunk = (vocab_size + kTopKBatchSlices - 1u) / kTopKBatchSlices;
+    if (chunk > kTopKBatchMaxChunk) {
+        // Fallback for vocab > 262,144
+        for (uint32_t t = 0u; t < batch_n; ++t) {
+            gpu_topk_logits(
+                d_logits + static_cast<size_t>(t) * vocab_size, vocab_size, kk,
+                d_stage_vals, d_stage_ids,
+                d_out_vals + static_cast<size_t>(t) * kk,
+                d_out_ids  + static_cast<size_t>(t) * kk,
+                stream
+            );
+        }
+        return;
+    }
+    dim3 g1(kTopKBatchSlices, batch_n);
+    dim3 g2(1u, batch_n);
+    topk_batch_stage1_kernel<<<g1, 256u, 0, stream>>>(d_logits, vocab_size, kk, d_stage_vals, d_stage_ids);
+    topk_batch_stage2_kernel<<<g2, 256u, 0, stream>>>(d_stage_vals, d_stage_ids, kTopKBatchSlices * kk, kk, d_out_vals, d_out_ids);
 }
 
 void gpu_init_iq3s_grid() {

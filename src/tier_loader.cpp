@@ -454,11 +454,13 @@ void TierLoader::load(const LoaderConfig& config) {
                 FILE_SHARE_READ,
                 nullptr,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
                 nullptr
             );
             if (sh.direct_file_handle != INVALID_HANDLE_VALUE) {
                 stats_.nvme_direct = true;
+                std::printf("[TierLoader] Tier-3 PLE: %s (direct Win32 async OVERLAPPED + 256 MiB 8-way LRU)\n",
+                            sh.path.filename().string().c_str());
             } else {
                 shard_needs_mmap[s] = true; // Fallback to mmap only if NO_BUFFERING open fails
             }

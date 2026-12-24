@@ -333,8 +333,7 @@ private:
     float*              d_h_final_g_     = nullptr; // [8, 2048] persistent graph output
     float*          d_h_sel_g_       = nullptr; // [7, 256]  persistent graph output
     uint32_t*       d_pos_ctx_       = nullptr; // [2] = { pos_anchor, ctx_len }
-    cudaGraphExec_t block_graph_     = nullptr;
-    uint32_t        block_graph_len_ = 0u;
+    cudaGraphExec_t block_graphs_[9]{}; // lazily captured per block_len (1..8)
     size_t          scratch_bytes_   = 0u;
 };
 

@@ -75,11 +75,12 @@ void DFlash2Drafter::unload() noexcept {
     d_pos_rings_.clear();
     kv_ring_bytes_ = 0u;
 
-    if (block_graph_) {
-        cudaGraphExecDestroy(block_graph_);
-        block_graph_ = nullptr;
+    for (auto& g : block_graphs_) {
+        if (g) {
+            cudaGraphExecDestroy(g);
+            g = nullptr;
+        }
     }
-    block_graph_len_ = 0u;
 
     free_ptr(d_ctx_feat_);
     free_ptr(d_res_);
@@ -452,21 +453,17 @@ void DFlash2Drafter::forward_block(
         }
     };
 
-    if (block_len == hdr_.block_size) {
-        if (!block_graph_ || block_graph_len_ != block_len) {
-            if (block_graph_) {
-                cudaGraphExecDestroy(block_graph_);
-                block_graph_ = nullptr;
-            }
+    if (block_len >= 1u && block_len <= 8u && block_len <= hdr_.block_size) {
+        cudaGraphExec_t& g_exec = block_graphs_[block_len];
+        if (!g_exec) {
             cudaGraph_t graph = nullptr;
             check_cuda_df2(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "df2 begin capture");
             emit_body();
             check_cuda_df2(cudaStreamEndCapture(stream, &graph), "df2 end capture");
-            check_cuda_df2(cudaGraphInstantiateWithFlags(&block_graph_, graph, 0), "df2 instantiate");
+            check_cuda_df2(cudaGraphInstantiateWithFlags(&g_exec, graph, 0), "df2 instantiate");
             check_cuda_df2(cudaGraphDestroy(graph), "df2 destroy template");
-            block_graph_len_ = block_len;
         }
-        check_cuda_df2(cudaGraphLaunch(block_graph_, stream), "df2 graph launch");
+        check_cuda_df2(cudaGraphLaunch(g_exec, stream), "df2 graph launch");
     } else {
         emit_body();
     }
@@ -720,6 +717,29 @@ bool DFlash2Drafter::run_oracle_selftest(const std::string& oracle_path, cudaStr
     float block_ms_10 = 0.0f;
     check_cuda_df2(cudaEventElapsedTime(&block_ms_10, ev0, ev1), "elapsed");
 
+    // Also measure causal B=6 graphed fast path and verify h_final[0..5] matches B=8
+    float block_ms_b6_10 = 0.0f;
+    float b6_vs_b8_err   = -1.0f;
+    if (oh.block_size >= 6u) {
+        const uint32_t b6_elems = 6u * oh.hidden_size;
+        std::vector<float> got_hf6(b6_elems);
+        for (int i = 0; i < 3; ++i) {
+            forward_block(d_bemb, 6u, oh.pos_anchor, d_hf, d_hs, stream);
+        }
+        check_cuda_df2(cudaMemcpyAsync(got_hf6.data(), d_hf, b6_elems * sizeof(float), cudaMemcpyDeviceToHost, stream), "D2H hf6");
+        check_cuda_df2(cudaEventRecord(ev0, stream), "ev0 b6");
+        for (int i = 0; i < 10; ++i) {
+            forward_block(d_bemb, 6u, oh.pos_anchor, d_hf, d_hs, stream);
+        }
+        check_cuda_df2(cudaEventRecord(ev1, stream), "ev1 b6");
+        check_cuda_df2(cudaEventSynchronize(ev1), "ev1 b6 sync");
+        check_cuda_df2(cudaEventElapsedTime(&block_ms_b6_10, ev0, ev1), "elapsed b6");
+        b6_vs_b8_err = 0.0f;
+        for (uint32_t i = 0; i < b6_elems; ++i) {
+            b6_vs_b8_err = std::max(b6_vs_b8_err, std::fabs(got_hf6[i] - got_hf[i]));
+        }
+    }
+
     // Per-op sub-stage timing breakdown (5 iterations)
     double t_q8 = 0.0, t_bf16 = 0.0, t_conv = 0.0, t_attn = 0.0;
     {
@@ -845,10 +865,10 @@ bool DFlash2Drafter::run_oracle_selftest(const std::string& oracle_path, cudaStr
                 er_ctx * 100.0, er_hf * 100.0, er_hs * 100.0, er_sc * 100.0, tok_match_ex, n_slots);
 
     const bool ok = oh.has_q8_outputs
-        ? (rr_ctx < 2.5e-3 && rr_hf < 2.5e-3 && rr_hs < 2.5e-3 && rr_sc < 2.5e-3 && tok_match_q8 == n_slots)
-        : (er_hf < 0.08 && tok_match_ex == n_slots);
-    std::printf("[SelfTest] DFlash2 Oracle: %s | warm 5-layer GPU block latency: %.3f ms\n",
-                ok ? "PASS" : "FAIL", block_ms_10 / 10.0f);
+        ? (rr_ctx < 2.5e-3 && rr_hf < 2.5e-3 && rr_hs < 2.5e-3 && rr_sc < 2.5e-3 && tok_match_q8 == n_slots && (b6_vs_b8_err < 0.0f || b6_vs_b8_err < 1e-6f))
+        : (er_hf < 0.08 && tok_match_ex == n_slots && (b6_vs_b8_err < 0.0f || b6_vs_b8_err < 1e-6f));
+    std::printf("[SelfTest] DFlash2 Oracle: %s | warm 5-layer GPU block latency: B=8 %.3f ms | B=6 %.3f ms (B6_vs_B8 max_err=%.2e)\n",
+                ok ? "PASS" : "FAIL", block_ms_10 / 10.0f, block_ms_b6_10 / 10.0f, b6_vs_b8_err);
     std::printf("[DFlash2 Profile] blk_total=%.2fms (q8=%.2f bf16=%.2f conv_act=%.2f attn=%.2f)\n",
                 t_q8 + t_bf16 + t_conv + t_attn, t_q8, t_bf16, t_conv, t_attn);
     return ok;

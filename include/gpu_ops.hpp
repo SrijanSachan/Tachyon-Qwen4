@@ -221,6 +221,19 @@ void gpu_topk_logits(
     cudaStream_t stream
 );
 
+// Strike E3.6: Exact 2-stage batched GPU top-k logit extraction (grid=(64, N) + (1, N))
+void gpu_topk_logits_batch(
+    const float* d_logits,      // [batch_n, vocab_size]
+    uint32_t     batch_n,
+    uint32_t     vocab_size,
+    uint32_t     k,             // 1..kMaxGpuTopK (64)
+    float*       d_stage_vals,  // [batch_n, 64 * k]
+    int32_t*     d_stage_ids,   // [batch_n, 64 * k]
+    float*       d_out_vals,    // [batch_n, k]
+    int32_t*     d_out_ids,     // [batch_n, k]
+    cudaStream_t stream
+);
+
 void gpu_init_iq3s_grid();
 
 void gpu_gather_rows(
@@ -435,7 +448,28 @@ void gpu_static_hot_moe_iq3s_q4k_fused(
     uint32_t       hidden_dim,          // 2048
     uint32_t       ffn_dim,             // 512
     uint32_t       top_k,               // 8
-    uint32_t       batch_n,             // 1..4
+    uint32_t       batch_n,             // 1..6
+    cudaStream_t   stream
+);
+
+// Strike E3.5: Graph-capturable 2-kernel fused static hot MoE (IQ4_XS gate/up + Q4_K down) for blk.24..39
+void gpu_static_hot_moe_iq4xs_q4k_fused(
+    const void*    d_hot_gate_iq4xs,
+    const void*    d_hot_up_iq4xs,
+    const void*    d_hot_down_q4k,
+    size_t         gate_expert_bytes,
+    size_t         up_expert_bytes,
+    size_t         down_expert_bytes,
+    const int32_t* d_layer_hot_slot_256,
+    const int32_t* d_topk_idx,          // [batch_n * top_k]
+    const float*   d_topk_wt,           // [batch_n * top_k]
+    const float*   d_branch_in,         // [batch_n * hidden_dim]
+    float*         d_swiglu_tmp,        // [batch_n * top_k * ffn_dim]
+    float*         d_gpu_moe_out_inout, // [batch_n * hidden_dim] (accumulates += onto shexp)
+    uint32_t       hidden_dim,          // 2048
+    uint32_t       ffn_dim,             // 512
+    uint32_t       top_k,               // 8
+    uint32_t       batch_n,             // 1..6
     cudaStream_t   stream
 );
 

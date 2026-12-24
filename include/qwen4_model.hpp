@@ -134,6 +134,8 @@ struct SpecStepResult {
     bool                 used_suffix         = false;
     uint32_t             unique_experts_sum  = 0;
     uint32_t             hot_experts_sum     = 0;
+    uint32_t             hot_l0_23_sum       = 0;
+    uint32_t             hot_l24_39_sum      = 0;
     uint32_t             total_experts_sum   = 0;
     double               draft_ms            = 0.0;
     double               verify_ms           = 0.0;
@@ -145,6 +147,10 @@ struct SpecStepResult {
     double               cpu_p2_ms           = 0.0;
     double               lm_sync_ms          = 0.0;
     double               mtp_refresh_ms      = 0.0;
+    double               rollback_ms         = 0.0;
+    double               ingest_ms           = 0.0;
+    double               sample_ms           = 0.0;
+    double               ple_ms              = 0.0;
     double               total_ms            = 0.0;
 };
 
@@ -218,17 +224,23 @@ public:
     void set_turbo_tail_skip(bool enable) noexcept { moe_.set_turbo_tail_skip(enable); }
     [[nodiscard]] bool turbo_tail_skip() const noexcept { return moe_.turbo_tail_skip(); }
 
-    // Strike #1: Static blk.0..23 IQ3_S VRAM Hot-Expert Cache (WDDM-safe, CUDA-Graph-preserving)
-    static constexpr uint32_t kHotLayerLimit = 24u;
+    // Strike #1 / E3.5: Static all-40-layer VRAM Hot-Expert Cache (blk.0..23 IQ3_S + blk.24..39 IQ4_XS)
+    static constexpr uint32_t kHotLayerLimit  = 40u;
+    static constexpr uint32_t kHotIq3sLayers  = 24u;
     bool     load_hot_freq_file(const std::string& path);
     bool     save_hot_freq_file(const std::string& path);
     uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 480u, uint32_t min_free_vram_mib = 880u);
     void     clear_static_hot_cache();
-    [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_; }
+    [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_ + static_hot_iq4xs_count_; }
+    [[nodiscard]] uint32_t static_hot_iq3s_count()   const noexcept { return static_hot_count_; }
+    [[nodiscard]] uint32_t static_hot_iq4xs_count()  const noexcept { return static_hot_iq4xs_count_; }
+    [[nodiscard]] bool     loaded_hot_freq_legacy_24() const noexcept { return loaded_hot_freq_legacy_24_; }
     [[nodiscard]] PleCacheStats ple_cache_stats() const noexcept { return ngram_prefetcher_.stats(); }
     float    self_test_static_hot_expert();
+    float    self_test_static_hot_iq4xs_expert();
     void     self_test_strike2_kernels();
     float    self_test_deltanet_replay_rollback();
+    float    self_test_gpu_topk_sparse_verify();
 
 private:
     struct LayerWeights {
@@ -362,7 +374,10 @@ private:
         double*        out_cpu_l0_23_ms  = nullptr,
         double*        out_cpu_l24_39_ms = nullptr,
         double*        out_cpu_p1_ms     = nullptr,
-        double*        out_cpu_p2_ms     = nullptr
+        double*        out_cpu_p2_ms     = nullptr,
+        uint32_t*      out_hot_l0_23     = nullptr,
+        uint32_t*      out_hot_l24_39    = nullptr,
+        double*        out_ple_ms        = nullptr
     );
 
     void restore_snapshot(uint32_t snap_idx);
@@ -482,9 +497,11 @@ private:
     float*   d_mapped_batch_cpu_out_   = nullptr;
 
     uint32_t topk_stage_blocks_ = 0;
-    float*   d_topk_stage_vals_ = nullptr;
-    int32_t* d_topk_stage_ids_  = nullptr;
-    float*   d_topk_out_vals_   = nullptr;
+    float*   d_topk_stage_vals_       = nullptr;
+    int32_t* d_topk_stage_ids_        = nullptr;
+    float*   d_topk_batch_stage_vals_ = nullptr;
+    int32_t* d_topk_batch_stage_ids_  = nullptr;
+    float*   d_topk_out_vals_         = nullptr;
     int32_t* d_topk_out_ids_    = nullptr;
     float*   h_topk_out_vals_   = nullptr;
     int32_t* h_topk_out_ids_    = nullptr;
@@ -495,9 +512,10 @@ private:
     bool     hot_promotions_enabled_ = true;
     uint64_t hot_decay_counter_      = 0;
 
-    // Strike E3.4: 1-slot pre-step DeltaNet snapshot + lightweight recurrence replay buffer
-    std::vector<float*> d_pre_dn_conv_;
-    std::vector<float*> d_pre_dn_ssm_;
+    // Strike E3.5: Contiguous single-slab DeltaNet live state + 1-slot pre-step backup
+    float*              d_dn_state_slab_     = nullptr;
+    float*              d_pre_dn_state_slab_ = nullptr;
+    size_t              dn_state_slab_bytes_ = 0u;
     std::vector<float*> d_dn_replay_qkv_in_;
     std::vector<float*> d_dn_replay_ba_;
     std::array<StateSnapshot, kMaxDraftK> snapshots_{};
@@ -525,17 +543,25 @@ private:
 
     std::array<std::array<int32_t, 256>, kHotLayerLimit>  static_hot_slot_{};
     std::array<std::array<uint32_t, 256>, kHotLayerLimit> expert_freq_{};
-    uint32_t static_hot_count_      = 0u;
-    size_t   static_hot_gate_bytes_ = 0u;
-    size_t   static_hot_up_bytes_   = 0u;
-    size_t   static_hot_down_bytes_ = 0u;
-    int32_t* d_static_hot_slot_     = nullptr;
-    uint8_t* d_static_hot_gate_     = nullptr;
-    uint8_t* d_static_hot_up_       = nullptr;
-    uint8_t* d_static_hot_down_     = nullptr;
-    float*   d_static_hot_in_       = nullptr;
-    float*   d_static_hot_tmp_      = nullptr;
-    float*   d_static_hot_out_      = nullptr;
+    bool     loaded_hot_freq_legacy_24_ = false;
+    uint32_t static_hot_count_          = 0u;
+    uint32_t static_hot_iq4xs_count_    = 0u;
+    size_t   static_hot_gate_bytes_     = 0u;
+    size_t   static_hot_up_bytes_       = 0u;
+    size_t   static_hot_down_bytes_     = 0u;
+    size_t   static_hot_iq4xs_gate_b_   = 0u;
+    size_t   static_hot_iq4xs_up_b_     = 0u;
+    size_t   static_hot_iq4xs_down_b_   = 0u;
+    int32_t* d_static_hot_slot_         = nullptr;
+    uint8_t* d_static_hot_gate_         = nullptr;
+    uint8_t* d_static_hot_up_           = nullptr;
+    uint8_t* d_static_hot_down_         = nullptr;
+    uint8_t* d_static_hot_iq4xs_gate_   = nullptr;
+    uint8_t* d_static_hot_iq4xs_up_     = nullptr;
+    uint8_t* d_static_hot_iq4xs_down_   = nullptr;
+    float*   d_static_hot_in_           = nullptr;
+    float*   d_static_hot_tmp_          = nullptr;
+    float*   d_static_hot_out_          = nullptr;
     uint32_t* d_cur_pos_            = nullptr;
 
     std::unique_ptr<DFlash2Drafter> dflash2_;

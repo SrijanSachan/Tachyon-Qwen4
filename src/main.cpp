@@ -39,6 +39,8 @@ struct BenchRun {
     double               avg_emitted    = 1.0;
     double               avg_uniq_exps  = 0.0;
     double               hot_hit_pct    = 0.0;
+    double               hot_l0_23_pct  = 0.0;
+    double               hot_l24_39_pct = 0.0;
     double               avg_draft_ms   = 0.0;
     double               avg_verify_ms  = 0.0;
     double               avg_stage_ms   = 0.0;
@@ -49,6 +51,10 @@ struct BenchRun {
     double               avg_cpu_p2_ms   = 0.0;
     double               avg_lm_sync_ms  = 0.0;
     double               avg_mtp_ref_ms = 0.0;
+    double               avg_rollback_ms = 0.0;
+    double               avg_ingest_ms   = 0.0;
+    double               avg_sample_ms   = 0.0;
+    double               avg_ple_ms      = 0.0;
     double               avg_draft_k    = 0.0;
     double               suffix_pct     = 0.0;
 };
@@ -343,6 +349,8 @@ BenchRun run_generation(
     uint64_t total_drafted  = 0;
     uint64_t uniq_exps_acc  = 0;
     uint64_t hot_exps_acc   = 0;
+    uint64_t hot_l023_acc   = 0;
+    uint64_t hot_l2439_acc  = 0;
     uint64_t tot_exps_acc   = 0;
     double   draft_ms_acc   = 0.0;
     double   verify_ms_acc  = 0.0;
@@ -353,7 +361,11 @@ BenchRun run_generation(
     double   cpu_p1_ms_acc   = 0.0;
     double   cpu_p2_ms_acc   = 0.0;
     double   lm_sync_ms_acc  = 0.0;
-    double   mtp_ref_ms_acc = 0.0;
+    double   mtp_ref_ms_acc  = 0.0;
+    double   rollback_ms_acc = 0.0;
+    double   ingest_ms_acc   = 0.0;
+    double   sample_ms_acc   = 0.0;
+    double   ple_ms_acc      = 0.0;
     uint64_t suffix_rounds   = 0;
 
     auto emit = [&](int32_t tid) -> bool {
@@ -381,12 +393,18 @@ BenchRun run_generation(
             cpu_l24_39_acc += sr.cpu_l24_39_ms;
             cpu_p1_ms_acc  += sr.cpu_p1_ms;
             cpu_p2_ms_acc  += sr.cpu_p2_ms;
-            lm_sync_ms_acc += sr.lm_sync_ms;
-            mtp_ref_ms_acc += sr.mtp_refresh_ms;
+            lm_sync_ms_acc  += sr.lm_sync_ms;
+            mtp_ref_ms_acc  += sr.mtp_refresh_ms;
+            rollback_ms_acc += sr.rollback_ms;
+            ingest_ms_acc   += sr.ingest_ms;
+            sample_ms_acc   += sr.sample_ms;
+            ple_ms_acc      += sr.ple_ms;
             total_accepted += sr.accepted_drafts;
             total_drafted  += sr.drafted_count;
             uniq_exps_acc  += sr.unique_experts_sum;
             hot_exps_acc   += sr.hot_experts_sum;
+            hot_l023_acc   += sr.hot_l0_23_sum;
+            hot_l2439_acc  += sr.hot_l24_39_sum;
             tot_exps_acc   += sr.total_experts_sum;
             if (sr.used_suffix) ++suffix_rounds;
             ++rounds;
@@ -413,6 +431,8 @@ BenchRun run_generation(
         out.avg_emitted    = rounds > 0 ? (static_cast<double>(gen_count) / rounds) : 1.0;
         out.avg_uniq_exps  = rounds > 0 ? (static_cast<double>(uniq_exps_acc) / (rounds * 40.0)) : 8.0;
         out.hot_hit_pct    = tot_exps_acc > 0 ? (100.0 * hot_exps_acc / tot_exps_acc) : 0.0;
+        out.hot_l0_23_pct  = tot_exps_acc > 0 ? (100.0 * hot_l023_acc / (tot_exps_acc * 24.0 / 40.0)) : 0.0;
+        out.hot_l24_39_pct = tot_exps_acc > 0 ? (100.0 * hot_l2439_acc / (tot_exps_acc * 16.0 / 40.0)) : 0.0;
         out.avg_draft_ms   = rounds > 0 ? (draft_ms_acc / rounds) : 0.0;
         out.avg_verify_ms  = rounds > 0 ? (verify_ms_acc / rounds) : 0.0;
         out.avg_stage_ms   = rounds > 0 ? (stage_ms_acc / rounds) : 0.0;
@@ -421,17 +441,20 @@ BenchRun run_generation(
         out.avg_cpu_l24_39 = rounds > 0 ? (cpu_l24_39_acc / rounds) : 0.0;
         out.avg_cpu_p1_ms  = rounds > 0 ? (cpu_p1_ms_acc / rounds) : 0.0;
         out.avg_cpu_p2_ms  = rounds > 0 ? (cpu_p2_ms_acc / rounds) : 0.0;
-        out.avg_lm_sync_ms = rounds > 0 ? (lm_sync_ms_acc / rounds) : 0.0;
-        out.avg_mtp_ref_ms = rounds > 0 ? (mtp_ref_ms_acc / rounds) : 0.0;
+        out.avg_lm_sync_ms  = rounds > 0 ? (lm_sync_ms_acc / rounds) : 0.0;
+        out.avg_mtp_ref_ms  = rounds > 0 ? (mtp_ref_ms_acc / rounds) : 0.0;
+        out.avg_rollback_ms = rounds > 0 ? (rollback_ms_acc / rounds) : 0.0;
+        out.avg_ingest_ms   = rounds > 0 ? (ingest_ms_acc / rounds) : 0.0;
+        out.avg_sample_ms   = rounds > 0 ? (sample_ms_acc / rounds) : 0.0;
+        out.avg_ple_ms      = rounds > 0 ? (ple_ms_acc / rounds) : 0.0;
         out.avg_draft_k    = rounds > 0 ? (static_cast<double>(total_drafted) / rounds) : 0.0;
         out.suffix_pct     = rounds > 0 ? (100.0 * suffix_rounds / rounds) : 0.0;
     }
 
     if (print_stream && gen_count > 0) {
         if (draft_k > 0 && model.drafter_available()) {
-            const double hot_l023 = out.hot_hit_pct * (40.0 / 24.0);
-            std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot_L0_23=%.1f%% | uniq_exp=%.1f/layer | effort=%s%s]\n",
-                        gen_count, gen_ms, out.tok_s, out.accept_rate, out.avg_emitted, out.avg_draft_k, hot_l023, out.avg_uniq_exps,
+            std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot=%.1f%%/%.1f%% | uniq_exp=%.1f/layer | effort=%s%s]\n",
+                        gen_count, gen_ms, out.tok_s, out.accept_rate, out.avg_emitted, out.avg_draft_k, out.hot_l0_23_pct, out.hot_l24_39_pct, out.avg_uniq_exps,
                         effort_name(effort), model.turbo_tail_skip() ? " | TURBO" : "");
         } else {
             std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s]\n", gen_count, gen_ms, out.tok_s);
@@ -758,6 +781,8 @@ static void run_chat_turn(
     uint64_t total_drafted  = 0u;
     uint64_t uniq_exps_acc  = 0u;
     uint64_t hot_exps_acc   = 0u;
+    uint64_t hot_l023_acc   = 0u;
+    uint64_t hot_l2439_acc  = 0u;
     uint64_t tot_exps_acc   = 0u;
 
     const uint32_t ctx_room    = (model.config().max_seq_len > chat_pos + 4u)
@@ -820,6 +845,8 @@ static void run_chat_turn(
             total_drafted  += sr.drafted_count;
             uniq_exps_acc  += sr.unique_experts_sum;
             hot_exps_acc   += sr.hot_experts_sum;
+            hot_l023_acc   += sr.hot_l0_23_sum;
+            hot_l2439_acc  += sr.hot_l24_39_sum;
             tot_exps_acc   += sr.total_experts_sum;
             ++rounds;
 
@@ -847,9 +874,10 @@ static void run_chat_turn(
         const double avg_emit = rounds > 0u ? (static_cast<double>(gen_count) / rounds) : 1.0;
         const double avg_k    = rounds > 0u ? (static_cast<double>(total_drafted) / rounds) : 0.0;
         const double uniq_exp = rounds > 0u ? (static_cast<double>(uniq_exps_acc) / (rounds * 40.0)) : 8.0;
-        const double hot_l023 = tot_exps_acc > 0u ? ((100.0 * hot_exps_acc / tot_exps_acc) * (40.0 / 24.0)) : 0.0;
-        std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot_L0_23=%.1f%% | uniq_exp=%.1f/layer | ctx=%u/%u | effort=%s%s]\n",
-                    gen_count, gen_ms, tok_s, accept, avg_emit, avg_k, hot_l023, uniq_exp,
+        const double hot_l023  = tot_exps_acc > 0u ? (100.0 * hot_l023_acc / (tot_exps_acc * 24.0 / 40.0)) : 0.0;
+        const double hot_l2439 = tot_exps_acc > 0u ? (100.0 * hot_l2439_acc / (tot_exps_acc * 16.0 / 40.0)) : 0.0;
+        std::printf("\n[Decode: %zu tok in %.1f ms | %.2f tok/s | accept=%.1f%% | %.2f tok/round | avgK=%.2f | hot=%.1f%%/%.1f%% | uniq_exp=%.1f/layer | ctx=%u/%u | effort=%s%s]\n",
+                    gen_count, gen_ms, tok_s, accept, avg_emit, avg_k, hot_l023, hot_l2439, uniq_exp,
                     chat_pos, model.config().max_seq_len, effort_name(effort),
                     model.turbo_tail_skip() ? " | TURBO" : "");
     }
@@ -964,14 +992,25 @@ int main(int argc, char** argv) {
             model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 32768u));
         }
 
-        const uint32_t hot_budget_mib = use_dflash2 ? 960u : 480u;
-        const uint32_t hot_min_free   = use_dflash2 ? 940u : 920u;
+        const uint32_t hot_budget_mib = use_dflash2 ? 900u : 480u;
+        const uint32_t hot_min_free   = use_dflash2 ? 1140u : 940u;
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
+            if (model.loaded_hot_freq_legacy_24()) {
+                // Seed blk.24..39 via forward_verify_batch (draft_k >= 1; draft_k=0 skips expert_freq_!)
+                qwen4::SamplerParams g0{};
+                g0.temperature = 0.0f;
+                const uint32_t seed_k = model.drafter_available() ? 1u : 0u;
+                run_generation(model, tokenizer, "implement binary search in c++", g0, seed_k, 32u, false);
+            }
             const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(hot_budget_mib, hot_min_free);
             if (loaded_hot > 0u) {
                 const float hot_err = model.self_test_static_hot_expert();
                 std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
+                if (model.static_hot_iq4xs_count() > 0u) {
+                    const float hot4_err = model.self_test_static_hot_iq4xs_expert();
+                    std::printf("[SelfTest] GPU Static IQ4_XS Expert: max_err=%.2e\n", hot4_err);
+                }
             }
         }
 
@@ -1047,6 +1086,31 @@ int main(int argc, char** argv) {
                             break;
                         }
                     }
+                    // Also test parallel OVERLAPPED batch prefetch (including duplicates + EOF row)
+                    if (ple_ok) {
+                        qwen4::NgramPrefetcher pf_async(nv);
+                        const uint64_t batch_rows[8] = {
+                            0u, 31u, 127u, 1024u, 31u, 4096u, nv.num_rows - 2u, nv.num_rows - 1u
+                        };
+                        pf_async.prefetch_batch_async(std::span<const uint64_t>(batch_rows, 8u));
+                        pf_async.wait_prefetch_async();
+                        for (uint64_t r : batch_rows) {
+                            const uint8_t* p = pf_async.row_ptr(r);
+                            LARGE_INTEGER li{};
+                            li.QuadPart = static_cast<LONGLONG>(nv.file_offset + r * nv.row_bytes);
+                            DWORD got = 0u;
+                            if (!p || !SetFilePointerEx(h_buf, li, nullptr, FILE_BEGIN) ||
+                                !ReadFile(h_buf, ref.data(), static_cast<DWORD>(nv.row_bytes), &got, nullptr) ||
+                                got != nv.row_bytes ||
+                                std::memcmp(p, ref.data(), nv.row_bytes) != 0) {
+                                ple_ok = false;
+                                break;
+                            }
+                        }
+                        if (pf_async.stats().read_errors != 0u) {
+                            ple_ok = false;
+                        }
+                    }
                     CloseHandle(h_buf);
                 }
             }
@@ -1078,6 +1142,9 @@ int main(int argc, char** argv) {
             const float rb_err = model.self_test_deltanet_replay_rollback();
             std::printf("[SelfTest] DeltaNet 1-Slot Replay Rollback : %s (max_err=%.2e)\n",
                         (rb_err >= 0.0f && rb_err < 1e-5f) ? "PASS" : "FAIL", rb_err);
+            const float tk_err = model.self_test_gpu_topk_sparse_verify();
+            std::printf("[SelfTest] GPU Top-K Sparse Verify         : %s (max_err=%.2e)\n",
+                        (tk_err >= 0.0f && tk_err < 1e-6f) ? "PASS" : "FAIL", tk_err);
         }
 
         if (model.drafter_available()) {
@@ -1150,24 +1217,28 @@ int main(int argc, char** argv) {
 
                 const auto ra600 = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
                 const double a600_other = ra600.avg_verify_ms - (ra600.avg_stage_ms + ra600.avg_cpu_moe_ms + ra600.avg_lm_sync_ms + ra600.avg_mtp_ref_ms);
-                const double ra600_hot_l023 = ra600.hot_hit_pct * (40.0 / 24.0);
                 const double ra600_ovh = ra600.avg_cpu_moe_ms - ra600.avg_cpu_p1_ms - ra600.avg_cpu_p2_ms;
-                std::printf("  [Adapt+Suf spin=600us] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                std::printf("  [Adapt+Suf spin=600us] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                             ra600.tok_s, ra600.tok_s / std::max(r0.tok_s, 1e-6),
-                            ra600.accept_rate, ra600.avg_emitted, ra600.avg_draft_k, ra600.suffix_pct, ra600.avg_uniq_exps, ra600_hot_l023,
+                            ra600.accept_rate, ra600.avg_emitted, ra600.avg_draft_k, ra600.suffix_pct, ra600.avg_uniq_exps, ra600.hot_l0_23_pct, ra600.hot_l24_39_pct,
                             ra600.avg_draft_ms, ra600.avg_verify_ms,
                             ra600.avg_stage_ms, ra600.avg_cpu_moe_ms, ra600.avg_lm_sync_ms, ra600.avg_mtp_ref_ms, a600_other);
                 std::printf("      -> cpu breakdown: L0-23=%.1fms L24-39=%.1fms | P1=%.1fms P2=%.1fms overhead=%.1fms\n",
                             ra600.avg_cpu_l0_23, ra600.avg_cpu_l24_39, ra600.avg_cpu_p1_ms, ra600.avg_cpu_p2_ms, ra600_ovh);
+                std::printf("      -> oth breakdown: sample=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
+                            ra600.avg_sample_ms, ra600.avg_rollback_ms, ra600.avg_ingest_ms, ra600.avg_ple_ms,
+                            std::max(0.0, a600_other - ra600.avg_ple_ms));
                 best_s = std::max(best_s, ra600.tok_s);
 
                 const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
                 const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
-                const double ras_hot_l023 = ras.hot_hit_pct * (40.0 / 24.0);
-                std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                            ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras_hot_l023,
+                std::printf("  [Stoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras.hot_l0_23_pct, ras.hot_l24_39_pct,
                             ras.avg_draft_ms, ras.avg_verify_ms,
                             ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
+                std::printf("      -> oth breakdown: sample=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
+                            ras.avg_sample_ms, ras.avg_rollback_ms, ras.avg_ingest_ms, ras.avg_ple_ms,
+                            std::max(0.0, as_other - ras.avg_ple_ms));
 
                 // Phase D3: ReflexBandit A/B
                 sc.use_reflex_bandit = true;
@@ -1423,7 +1494,8 @@ int main(int argc, char** argv) {
                         const bool ok = model.save_hot_freq_file(hot_freq_path);
                         std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
                         if (ok) {
-                            model.build_static_iq3s_hot_cache(hot_budget_mib, hot_min_free);
+                            const uint32_t save_min_free = use_dflash2 ? 1120u : 940u;
+                            model.build_static_iq3s_hot_cache(hot_budget_mib, save_min_free);
                         }
                     } else {
                         std::printf("[Unknown command] Type /help for commands.\n");

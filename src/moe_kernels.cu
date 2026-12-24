@@ -980,4 +980,201 @@ void gpu_matvec_q6_K_indexed_rows(
     );
 }
 
+// Strike E3.5: 2-kernel fused device-side static hot MoE (IQ4_XS gate/up + Q4_K down) for blk.24..39.
+__device__ __constant__ int8_t c_iq4nl_hot_lut[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ float load_half_unaligned_moe(const uint8_t* ptr) {
+    const uint16_t bits = static_cast<uint16_t>(__ldg(ptr)) | (static_cast<uint16_t>(__ldg(ptr + 1)) << 8);
+    return __half2float(__ushort_as_half(bits));
+}
+
+__global__ void static_hot_moe_gate_up_swiglu_iq4xs_kernel(
+    const uint8_t* __restrict__ d_hot_gate,
+    const uint8_t* __restrict__ d_hot_up,
+    size_t                      gate_expert_bytes,
+    size_t                      up_expert_bytes,
+    const int32_t* __restrict__ d_layer_hot_slot,
+    const int32_t* __restrict__ d_topk_idx,
+    const float*   __restrict__ d_branch_in,
+    float*         __restrict__ d_swiglu_tmp,
+    uint32_t                    hidden_dim,
+    uint32_t                    ffn_dim,
+    uint32_t                    top_k
+) {
+    const uint32_t row  = blockIdx.x * (blockDim.x / 32u) + (threadIdx.x >> 5);
+    const uint32_t k    = blockIdx.y;
+    const uint32_t t    = blockIdx.z;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= ffn_dim) return;
+
+    const size_t  ev   = static_cast<size_t>(t) * top_k + k;
+    const int32_t eid  = __ldg(d_topk_idx + ev);
+    const int32_t slot = (eid >= 0 && eid < 256) ? __ldg(d_layer_hot_slot + eid) : -1;
+    if (slot < 0) return;
+
+    const uint32_t n_blocks   = hidden_dim / 256u;
+    const size_t   row_stride = static_cast<size_t>(n_blocks) * 136u;
+    const uint8_t* g_row      = d_hot_gate + static_cast<size_t>(slot) * gate_expert_bytes + static_cast<size_t>(row) * row_stride;
+    const uint8_t* u_row      = d_hot_up   + static_cast<size_t>(slot) * up_expert_bytes   + static_cast<size_t>(row) * row_stride;
+    const float*   x_t        = d_branch_in + static_cast<size_t>(t) * hidden_dim;
+
+    const uint32_t sub = lane >> 4;   // 0 or 1
+    const uint32_t j   = lane & 15u;  // 0..15
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* gb       = g_row + static_cast<size_t>(b) * 136u;
+        const uint8_t* ub       = u_row + static_cast<size_t>(b) * 136u;
+        const float    gd       = load_half_unaligned_moe(gb);
+        const float    ud       = load_half_unaligned_moe(ub);
+        const uint16_t gsh      = static_cast<uint16_t>(__ldg(gb + 2)) | (static_cast<uint16_t>(__ldg(gb + 3)) << 8);
+        const uint16_t ush      = static_cast<uint16_t>(__ldg(ub + 2)) | (static_cast<uint16_t>(__ldg(ub + 3)) << 8);
+        const uint8_t* gsl      = gb + 4;
+        const uint8_t* usl      = ub + 4;
+        const uint8_t* gqs      = gb + 8;
+        const uint8_t* uqs      = ub + 8;
+
+        #pragma unroll
+        for (uint32_t pair = 0; pair < 4u; ++pair) {
+            const uint32_t ib   = pair * 2u + sub;
+            const uint32_t c_lo = b * 256u + ib * 32u + j;
+            const float    x_lo = __ldg(x_t + c_lo);
+            const float    x_hi = __ldg(x_t + c_lo + 16u);
+
+            const int gls = static_cast<int>((__ldg(gsl + (ib >> 1)) >> (4u * (ib & 1u))) & 0x0Fu)
+                          | (static_cast<int>((gsh >> (2u * ib)) & 3u) << 4);
+            const float   gdl = gd * static_cast<float>(gls - 32);
+            const uint8_t gqb = __ldg(gqs + ib * 16u + j);
+            acc_g = fmaf(gdl * static_cast<float>(c_iq4nl_hot_lut[gqb & 0x0Fu]), x_lo, acc_g);
+            acc_g = fmaf(gdl * static_cast<float>(c_iq4nl_hot_lut[gqb >> 4]),    x_hi, acc_g);
+
+            const int uls = static_cast<int>((__ldg(usl + (ib >> 1)) >> (4u * (ib & 1u))) & 0x0Fu)
+                          | (static_cast<int>((ush >> (2u * ib)) & 3u) << 4);
+            const float   udl = ud * static_cast<float>(uls - 32);
+            const uint8_t uqb = __ldg(uqs + ib * 16u + j);
+            acc_u = fmaf(udl * static_cast<float>(c_iq4nl_hot_lut[uqb & 0x0Fu]), x_lo, acc_u);
+            acc_u = fmaf(udl * static_cast<float>(c_iq4nl_hot_lut[uqb >> 4]),    x_hi, acc_u);
+        }
+    }
+
+    acc_g = warp_reduce_sum_moe(acc_g);
+    acc_u = warp_reduce_sum_moe(acc_u);
+    if (lane == 0u) {
+        d_swiglu_tmp[ev * ffn_dim + row] = (acc_g / (1.0f + expf(-acc_g))) * acc_u;
+    }
+}
+
+__global__ void static_hot_moe_down_reduce_q4k_moe_kernel(
+    const uint8_t* __restrict__ d_hot_down,
+    size_t                      down_expert_bytes,
+    const int32_t* __restrict__ d_layer_hot_slot,
+    const int32_t* __restrict__ d_topk_idx,
+    const float*   __restrict__ d_topk_wt,
+    const float*   __restrict__ d_swiglu_tmp,
+    float*         __restrict__ d_gpu_moe_out_inout,
+    uint32_t                    hidden_dim,
+    uint32_t                    ffn_dim,
+    uint32_t                    top_k
+) {
+    const uint32_t row  = blockIdx.x * (blockDim.x / 32u) + (threadIdx.x >> 5);
+    const uint32_t t    = blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= hidden_dim) return;
+
+    const uint32_t n_blocks   = ffn_dim / 256u;
+    const size_t   row_stride = static_cast<size_t>(n_blocks) * 144u;
+    float total = 0.0f;
+
+    for (uint32_t k = 0; k < top_k; ++k) {
+        const size_t  ev   = static_cast<size_t>(t) * top_k + k;
+        const int32_t eid  = __ldg(d_topk_idx + ev);
+        const int32_t slot = (eid >= 0 && eid < 256) ? __ldg(d_layer_hot_slot + eid) : -1;
+        if (slot < 0) continue;
+
+        const float    wt    = __ldg(d_topk_wt + ev);
+        const uint8_t* d_row = d_hot_down + static_cast<size_t>(slot) * down_expert_bytes + static_cast<size_t>(row) * row_stride;
+        const float*   xk    = d_swiglu_tmp + ev * ffn_dim;
+
+        float acc = 0.0f;
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            const uint8_t* blk  = d_row + static_cast<size_t>(b) * 144u;
+            const half2    dm   = __ldg(reinterpret_cast<const half2*>(blk));
+            const float    d    = __low2float(dm);
+            const float    dmin = __high2float(dm);
+
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc1, m1, sc2, m2;
+                get_scale_min_k4_moe(j * 2 + 0, blk + 4, sc1, m1);
+                get_scale_min_k4_moe(j * 2 + 1, blk + 4, sc2, m2);
+                const uint8_t  qbyte = __ldg(blk + 16 + j * 32 + lane);
+                const uint32_t c_lo  = b * 256u + j * 64u + lane;
+                acc = fmaf(fmaf(d * static_cast<float>(sc1), static_cast<float>(qbyte & 0x0Fu), -dmin * static_cast<float>(m1)), __ldg(xk + c_lo),        acc);
+                acc = fmaf(fmaf(d * static_cast<float>(sc2), static_cast<float>(qbyte >> 4),    -dmin * static_cast<float>(m2)), __ldg(xk + c_lo + 32u),  acc);
+            }
+        }
+        acc = warp_reduce_sum_moe(acc);
+        if (lane == 0u) total += wt * acc;
+    }
+
+    if (lane == 0u) {
+        d_gpu_moe_out_inout[static_cast<size_t>(t) * hidden_dim + row] += total;
+    }
+}
+
+void gpu_static_hot_moe_iq4xs_q4k_fused(
+    const void*    d_hot_gate_iq4xs,
+    const void*    d_hot_up_iq4xs,
+    const void*    d_hot_down_q4k,
+    size_t         gate_expert_bytes,
+    size_t         up_expert_bytes,
+    size_t         down_expert_bytes,
+    const int32_t* d_layer_hot_slot_256,
+    const int32_t* d_topk_idx,
+    const float*   d_topk_wt,
+    const float*   d_branch_in,
+    float*         d_swiglu_tmp,
+    float*         d_gpu_moe_out_inout,
+    uint32_t       hidden_dim,
+    uint32_t       ffn_dim,
+    uint32_t       top_k,
+    uint32_t       batch_n,
+    cudaStream_t   stream
+) {
+    if (batch_n == 0u || top_k == 0u) return;
+    constexpr uint32_t kWarps = 4u;
+    dim3 g1((ffn_dim + kWarps - 1u) / kWarps, top_k, batch_n);
+    static_hot_moe_gate_up_swiglu_iq4xs_kernel<<<g1, kWarps * 32u, 0, stream>>>(
+        static_cast<const uint8_t*>(d_hot_gate_iq4xs),
+        static_cast<const uint8_t*>(d_hot_up_iq4xs),
+        gate_expert_bytes,
+        up_expert_bytes,
+        d_layer_hot_slot_256,
+        d_topk_idx,
+        d_branch_in,
+        d_swiglu_tmp,
+        hidden_dim,
+        ffn_dim,
+        top_k
+    );
+
+    dim3 g2((hidden_dim + kWarps - 1u) / kWarps, batch_n);
+    static_hot_moe_down_reduce_q4k_moe_kernel<<<g2, kWarps * 32u, 0, stream>>>(
+        static_cast<const uint8_t*>(d_hot_down_q4k),
+        down_expert_bytes,
+        d_layer_hot_slot_256,
+        d_topk_idx,
+        d_topk_wt,
+        d_swiglu_tmp,
+        d_gpu_moe_out_inout,
+        hidden_dim,
+        ffn_dim,
+        top_k
+    );
+}
+
 } // namespace qwen4
