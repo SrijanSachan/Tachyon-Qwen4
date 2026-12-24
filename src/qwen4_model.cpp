@@ -428,6 +428,7 @@ void Qwen4Model::reset_state() {
     }
     check_cuda_m(cudaStreamSynchronize(stream_), "sync reset_state");
     suffix_matcher_.reset();
+    reflex_bandit_.reset();
     if (!h_draft_vocab_ids_.empty() && draft_base_count_ < h_draft_vocab_ids_.size()) {
         for (uint32_t i = 0; i < kDraftContextSlots; ++i) {
             const int32_t old_id = h_draft_vocab_ids_[draft_base_count_ + i];
@@ -2051,6 +2052,162 @@ int32_t Qwen4Model::continue_prefill_with_mtp(
     return next_tok;
 }
 
+uint32_t ReflexBandit::select_k_cap(uint32_t max_k, const VerifyCostProfile& cost) noexcept {
+    const uint32_t k_hi = std::min<uint32_t>(max_k, 3u);
+    if (k_hi == 0u) return 0u;
+
+    // Absorbing-refusal wakeup probe: exponentially back off 4 -> 8 -> 16 -> 32 -> 64
+    if (quiet_rounds >= probe_interval) {
+        quiet_rounds   = 0u;
+        probe_interval = std::min<uint32_t>(64u, probe_interval * 2u);
+        return 1u;
+    }
+
+    // Warm exploration: pull K=min(2, k_hi) -> 1 -> 3 first; K=0 only when acceptance is low or cost is high
+    const uint32_t first_arm = std::min<uint32_t>(2u, k_hi);
+    if (arm_pulls[first_arm] == 0u) return first_arm;
+    if (k_hi >= 1u && arm_pulls[1u] == 0u) return 1u;
+    if (k_hi >= 3u && arm_pulls[3u] == 0u) return 3u;
+    if (arm_pulls[0u] == 0u &&
+        (accept_ema < 0.30f || (cost.c_w[2] - 1.0f + cost.draft_delta) > accept_ema)) {
+        return 0u;
+    }
+
+    float    total_c          = 0.0f;
+    float    sum_mean         = 0.0f;
+    float    global_best_mean = 0.0f;
+    uint32_t n_pulled         = 0u;
+    for (uint32_t k = 0u; k <= k_hi; ++k) {
+        if (pull_count[k] >= 1e-4f) {
+            const float mean_k = reward_mass[k] / pull_count[k];
+            total_c          += pull_count[k];
+            sum_mean         += mean_k;
+            global_best_mean  = std::max(global_best_mean, mean_k);
+            ++n_pulled;
+        }
+    }
+    const float mean_obs = (n_pulled > 0u) ? (sum_mean / static_cast<float>(n_pulled)) : 1.0f;
+    const float log_term = std::log(total_c + 2.0f);
+
+    uint32_t best_k     = first_arm;
+    float    best_score = -1.0f;
+    for (uint32_t k = 0u; k <= k_hi; ++k) {
+        float score = 0.0f;
+        if (pull_count[k] < 1e-4f) {
+            float e_emit = 1.0f;
+            float p_pow  = 1.0f;
+            for (uint32_t j = 1u; j <= k; ++j) {
+                p_pow  *= accept_ema;
+                e_emit += p_pow;
+            }
+            const float t_rel = cost.c_w[k + 1] + static_cast<float>(k) * cost.draft_delta;
+            score = mean_obs * (e_emit / std::max(t_rel, 1e-4f));
+        } else {
+            const float mean_k    = reward_mass[k] / pull_count[k];
+            const float ucb_bonus = 0.08f * global_best_mean * std::sqrt(log_term / (pull_count[k] + 0.25f));
+            score = mean_k + ucb_bonus;
+        }
+        if (score > best_score) {
+            best_score = score;
+            best_k     = k;
+        }
+    }
+    return best_k;
+}
+
+void ReflexBandit::observe(uint32_t k_offered, uint32_t accepted, uint32_t emitted, double round_wall_ms) noexcept {
+    const uint32_t arm = std::min<uint32_t>(k_offered, kMaxArms - 1u);
+    const float    r_t = static_cast<float>(emitted) / static_cast<float>(std::max(round_wall_ms * 1e-3, 1e-5));
+    // Soft-decay unpulled arms (0.98) so cold-mmap Turn-1 pulls fade out; pulled arm uses kGamma (0.90)
+    for (uint32_t a = 0u; a < kMaxArms; ++a) {
+        if (a != arm) {
+            reward_mass[a] *= 0.98f;
+            pull_count[a]  *= 0.98f;
+        }
+    }
+    reward_mass[arm] = kGamma * reward_mass[arm] + r_t;
+    pull_count[arm]  = kGamma * pull_count[arm] + 1.0f;
+    arm_pulls[arm]  += 1u;
+    total_rounds    += 1u;
+
+    if (k_offered == 0u) {
+        // Absorbing-refusal guard: never modify accept_ema when no draft was offered
+        quiet_rounds += 1u;
+    } else {
+        const float rate = static_cast<float>(accepted) / static_cast<float>(k_offered);
+        accept_ema = 0.85f * accept_ema + 0.15f * rate;
+        if (accepted > 0u) {
+            quiet_rounds   = 0u;
+            probe_interval = 4u;
+        }
+    }
+}
+
+VerifyCostProfile Qwen4Model::calibrate_verify_cost() {
+    reset_state();
+    constexpr uint32_t kSeedLen = 4u;
+    const int32_t seed_toks[kSeedLen] = { 100, 200, 300, 400 };
+    uint32_t dummy_u = 0u, dummy_t = 0u;
+    const uint32_t hc_dim = cfg_.hc_count * cfg_.hidden_dim;
+
+    forward_verify_batch(seed_toks, kSeedLen, 0u, false, LogitMode::LastOnly, dummy_u, dummy_t);
+    if (d_mtp_prev_H_ && d_batch_saved_H_) {
+        check_cuda_m(
+            cudaMemcpyAsync(d_mtp_prev_H_, d_batch_saved_H_ + static_cast<size_t>(kSeedLen - 1u) * hc_dim,
+                            hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+            "calibrate copy d_mtp_prev_H"
+        );
+    }
+    check_cuda_m(cudaStreamSynchronize(stream_), "calibrate seed sync");
+
+    float t_w[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t w = 1u; w <= 4u; ++w) {
+        for (uint32_t wu = 0u; wu < 2u; ++wu) {
+            forward_verify_batch(seed_toks, w, kSeedLen, false, LogitMode::All, dummy_u, dummy_t);
+            check_cuda_m(cudaStreamSynchronize(stream_), "calibrate warmup sync");
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            forward_verify_batch(seed_toks, w, kSeedLen, false, LogitMode::All, dummy_u, dummy_t);
+            check_cuda_m(cudaStreamSynchronize(stream_), "calibrate iter sync");
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        t_w[w] = static_cast<float>(std::chrono::duration<double, std::milli>(t1 - t0).count() / 4.0);
+    }
+
+    float draft_ms = 0.0f;
+    if (mtp_ready_) {
+        SamplerParams greedy{};
+        greedy.temperature = 0.0f;
+        (void)mtp_forward_step(d_mtp_prev_H_, seed_toks[kSeedLen - 1u], kSeedLen - 1u, true, greedy);
+        check_cuda_m(cudaStreamSynchronize(stream_), "calibrate draft warmup sync");
+
+        const auto td0 = std::chrono::steady_clock::now();
+        for (uint32_t r = 0u; r < 3u; ++r) {
+            (void)mtp_forward_step(d_mtp_prev_H_, seed_toks[kSeedLen - 1u], kSeedLen - 1u, true, greedy);
+            check_cuda_m(cudaStreamSynchronize(stream_), "calibrate draft iter sync");
+        }
+        const auto td1 = std::chrono::steady_clock::now();
+        draft_ms = static_cast<float>(std::chrono::duration<double, std::milli>(td1 - td0).count() / 3.0);
+    }
+
+    VerifyCostProfile prof{};
+    prof.base_ms     = std::max(t_w[1], 0.1f);
+    prof.draft_ms    = draft_ms;
+    prof.draft_delta = draft_ms / prof.base_ms;
+    for (uint32_t w = 1u; w <= 4u; ++w) {
+        prof.c_w[w] = std::max(1.0f, t_w[w] / prof.base_ms);
+        if (w >= 2u) {
+            prof.c_w[w] = std::max(prof.c_w[w], prof.c_w[w - 1u] + 0.06f);
+        }
+    }
+    prof.calibrated = true;
+    verify_cost_ = prof;
+    reset_state();
+    return verify_cost_;
+}
+
 SpecStepResult Qwen4Model::speculative_decode_step(
     int32_t                     cur_token,
     uint32_t&                   pos_inout,
@@ -2096,25 +2253,41 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         }
     }
 
+    const bool use_bandit = spec_cfg_.use_reflex_bandit && !used_suffix;
     if (!used_suffix) {
+        const uint32_t k_cap = use_bandit
+            ? reflex_bandit_.select_k_cap(max_k, verify_cost_)
+            : max_k;
         float cum_conf = 1.0f;
-        for (uint32_t k = 0; k < max_k; ++k) {
+        for (uint32_t k = 0; k < k_cap; ++k) {
             const float*  prev_h    = (k == 0) ? d_mtp_prev_H_ : d_mtp_streams_4x_;
             float         step_conf = 1.0f;
+            const bool    want_conf = spec_cfg_.adaptive_k || use_bandit;
             const int32_t d_tok     = mtp_forward_step(
                 prev_h, verify_tokens[k], start_pos - 1 + k, true, sampler,
                 stochastic ? &draft_dists[k] : nullptr,
-                spec_cfg_.adaptive_k ? &step_conf : nullptr
+                want_conf ? &step_conf : nullptr
             );
             verify_tokens[k + 1] = d_tok;
             K = k + 1;
 
-            if (spec_cfg_.adaptive_k && K < max_k) {
+            if (K < k_cap) {
                 cum_conf *= step_conf;
-                if (K == 1) {
-                    if (step_conf < spec_cfg_.k2_conf_thresh) break;
-                } else {
-                    if (step_conf < spec_cfg_.k3_conf_thresh || cum_conf < spec_cfg_.cum_conf_thresh) break;
+                if (use_bandit) {
+                    const float marginal_floor =
+                        (verify_cost_.c_w[K + 1] - verify_cost_.c_w[K]) + verify_cost_.draft_delta;
+                    const float step_thresh = std::max(
+                        (K == 1u) ? spec_cfg_.k2_conf_thresh : spec_cfg_.k3_conf_thresh,
+                        marginal_floor
+                    );
+                    const float cum_thresh = std::max(spec_cfg_.cum_conf_thresh, marginal_floor);
+                    if (step_conf < step_thresh || cum_conf < cum_thresh) break;
+                } else if (spec_cfg_.adaptive_k) {
+                    if (K == 1) {
+                        if (step_conf < spec_cfg_.k2_conf_thresh) break;
+                    } else {
+                        if (step_conf < spec_cfg_.k3_conf_thresh || cum_conf < spec_cfg_.cum_conf_thresh) break;
+                    }
                 }
             }
         }
@@ -2260,7 +2433,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     }
 
     // 5. Refresh blk.40 MTP KV cache with true backbone hidden states (async on stream_!)
-    if (used_suffix) {
+    if (used_suffix || K == 0) {
         mtp_forward_step(d_mtp_prev_H_, verify_tokens[0], start_pos - 1, false, sampler);
     }
     for (uint32_t j = 0; j < accepted; ++j) {
@@ -2293,6 +2466,11 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     res.lm_sync_ms      = std::chrono::duration<double, std::milli>(t_after_accept - t_after_batch).count();
     res.mtp_refresh_ms  = std::chrono::duration<double, std::milli>(t_end - t_after_accept).count();
     res.total_ms        = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    if (use_bandit) {
+        reflex_bandit_.observe(
+            K, accepted, static_cast<uint32_t>(res.emitted_tokens.size()), res.total_ms
+        );
+    }
     return res;
 }
 

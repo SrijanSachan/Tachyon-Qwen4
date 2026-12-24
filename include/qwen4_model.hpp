@@ -77,13 +77,39 @@ struct ForwardStats {
     double   elapsed_ms        = 0.0;
 };
 
+struct VerifyCostProfile {
+    float c_w[5]      = { 0.0f, 1.0f, 1.13f, 1.28f, 1.42f }; // T_verify(W) / T_verify(1) for W=1..4
+    float draft_delta = 0.031f;                              // single MTP draft step / T_verify(1)
+    float base_ms     = 0.0f;                                // measured T_verify(1) in ms
+    float draft_ms    = 0.0f;                                // measured single MTP draft step in ms
+    bool  calibrated  = false;
+};
+
+struct ReflexBandit {
+    static constexpr uint32_t kMaxArms = 4;    // K = 0, 1, 2, 3
+    static constexpr float    kGamma   = 0.9f;
+
+    float    reward_mass[kMaxArms] = { 0.0f, 0.0f, 0.0f, 0.0f }; // S_K
+    float    pull_count[kMaxArms]  = { 0.0f, 0.0f, 0.0f, 0.0f }; // C_K
+    uint64_t arm_pulls[kMaxArms]   = { 0, 0, 0, 0 };
+    float    accept_ema            = 0.65f;
+    uint32_t quiet_rounds          = 0;
+    uint32_t probe_interval        = 4;        // backoff: 4 -> 8 -> 16 -> 32 -> 64
+    uint32_t total_rounds          = 0;
+
+    void reset() noexcept { *this = ReflexBandit{}; }
+    uint32_t select_k_cap(uint32_t max_k, const VerifyCostProfile& cost) noexcept;
+    void observe(uint32_t k_offered, uint32_t accepted, uint32_t emitted, double round_wall_ms) noexcept;
+};
+
 struct SpecConfig {
-    uint32_t shortlist_vocab  = 131072; // 0 = full 248320 vocab; 131072 (+ special tail) covers English+C++ BPE (~2x faster draft LM)
-    bool     adaptive_k       = false;  // confidence-gated early stop in [1 .. draft_k]
-    bool     use_suffix_draft = false;  // zero-cost 3/4-gram online suffix matcher
-    float    k2_conf_thresh   = 0.60f;  // min raw T=1.0 prob after k=1 to draft a 2nd token (K=2)
-    float    k3_conf_thresh   = 0.78f;  // min raw T=1.0 prob after k=2 to extend to a 3rd token (K=3)
-    float    cum_conf_thresh  = 0.58f;  // min cumulative raw T=1.0 prob to extend past K=2
+    uint32_t shortlist_vocab   = 131072; // 0 = full 248320 vocab; 131072 (+ special tail) covers English+C++ BPE (~2x faster draft LM)
+    bool     adaptive_k        = false;  // confidence-gated early stop in [1 .. draft_k]
+    bool     use_suffix_draft  = false;  // zero-cost 3/4-gram online suffix matcher
+    bool     use_reflex_bandit = false;  // discounted online tok/s bandit choosing K in {0..3}
+    float    k2_conf_thresh    = 0.60f;  // min raw T=1.0 prob after k=1 to draft a 2nd token (K=2)
+    float    k3_conf_thresh    = 0.78f;  // min raw T=1.0 prob after k=2 to extend to a 3rd token (K=3)
+    float    cum_conf_thresh   = 0.58f;  // min cumulative raw T=1.0 prob to extend past K=2
 };
 
 struct SpecStepResult {
@@ -127,6 +153,11 @@ public:
     void set_spec_config(const SpecConfig& scfg) noexcept { spec_cfg_ = scfg; }
     void init_draft_vocab(const std::vector<int32_t>& base_ids);
     [[nodiscard]] const SpecConfig& spec_config() const noexcept { return spec_cfg_; }
+    [[nodiscard]] const VerifyCostProfile& verify_cost_profile() const noexcept { return verify_cost_; }
+    void set_verify_cost_profile(const VerifyCostProfile& p) noexcept { verify_cost_ = p; }
+    VerifyCostProfile calibrate_verify_cost();
+    [[nodiscard]] const ReflexBandit& reflex_bandit() const noexcept { return reflex_bandit_; }
+    void reset_reflex_bandit() noexcept { reflex_bandit_.reset(); }
 
     ForwardStats forward_token(int32_t token_id, uint32_t pos, const SamplerParams& sampler = SamplerParams{});
     float        last_token_nll(int32_t target_id);
@@ -458,8 +489,10 @@ private:
     cudaGraphExec_t mtp_graph_post_draft_short_ = nullptr;
     uint32_t        mtp_graph_short_n_          = 0;
 
-    SpecConfig      spec_cfg_{};
-    SuffixMatcher   suffix_matcher_{};
+    SpecConfig        spec_cfg_{};
+    VerifyCostProfile verify_cost_{};
+    ReflexBandit      reflex_bandit_{};
+    SuffixMatcher     suffix_matcher_{};
 
     static constexpr uint32_t kDraftContextSlots = 512u;
     uint32_t                  draft_base_count_  = 0u;

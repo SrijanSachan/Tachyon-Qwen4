@@ -772,7 +772,7 @@ int main(int argc, char** argv) {
 #endif
     try {
         bool     run_bench   = false;
-        uint32_t max_seq_len = 4096u;
+        uint32_t max_seq_len = 8192u;
         std::filesystem::path shard1 =
             R"(D:\QWEN 4\UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf)";
 
@@ -857,6 +857,34 @@ int main(int argc, char** argv) {
         std::printf("[SelfTest] SuffixMatcher Longest-Match  : %s\n",
                     qwen4::SuffixMatcher::self_test() ? "PASS" : "FAIL");
 
+        // Phase D3: ReflexBandit absorbing-refusal guard self-test
+        {
+            qwen4::ReflexBandit b{};
+            qwen4::VerifyCostProfile vc{};
+            b.accept_ema = 0.70f;
+            b.arm_pulls[0] = b.arm_pulls[1] = b.arm_pulls[2] = b.arm_pulls[3] = 1u;
+            b.pull_count[0] = 1.0f; b.reward_mass[0] = 100.0f;
+            b.pull_count[1] = b.pull_count[2] = b.pull_count[3] = 1.0f;
+            b.reward_mass[1] = b.reward_mass[2] = b.reward_mass[3] = 1.0f;
+
+            const uint32_t expected_fires[6] = { 4u, 8u, 16u, 32u, 64u, 64u };
+            bool ok_bandit = true;
+            for (uint32_t fi = 0u; fi < 6u; ++fi) {
+                const uint32_t need = expected_fires[fi];
+                for (uint32_t q = 0u; q < need; ++q) {
+                    if (b.select_k_cap(3u, vc) != 0u) { ok_bandit = false; break; }
+                    b.observe(0u, 0u, 1u, 50.0);
+                    if (b.accept_ema != 0.70f) { ok_bandit = false; break; }
+                }
+                if (!ok_bandit) break;
+                if (b.select_k_cap(3u, vc) != 1u || b.accept_ema != 0.70f) { ok_bandit = false; break; }
+                b.observe(1u, 0u, 1u, 60.0);
+                b.accept_ema = 0.70f;
+            }
+            std::printf("[SelfTest] ReflexBandit Absorbing-Refusal Guard : %s\n",
+                        ok_bandit ? "PASS" : "FAIL");
+        }
+
         // Phase D: Direct Win32 PLE (NO_BUFFERING) byte-for-byte self-test
         {
             const auto nv = loader.get_ngram_table_view();
@@ -922,12 +950,13 @@ int main(int argc, char** argv) {
 
             // Apply proven optimal defaults for fast-boot and chat
             qwen4::SpecConfig sc{};
-            sc.shortlist_vocab  = 131072;
-            sc.adaptive_k       = true;
-            sc.use_suffix_draft = true;
-            sc.k2_conf_thresh   = 0.65f;
-            sc.k3_conf_thresh   = 0.80f;
-            sc.cum_conf_thresh  = 0.55f;
+            sc.shortlist_vocab   = 131072;
+            sc.adaptive_k        = true;
+            sc.use_suffix_draft  = true;
+            sc.use_reflex_bandit = true;
+            sc.k2_conf_thresh    = 0.65f;
+            sc.k3_conf_thresh    = 0.80f;
+            sc.cum_conf_thresh   = 0.55f;
             model.set_spec_config(sc);
             model.set_pool_spin_us(600u);
 
@@ -946,6 +975,20 @@ int main(int argc, char** argv) {
 
                 std::printf("\n=== Lean Benchmark Suite (%u greedy tokens, --bench) ===\n", kBenchToks);
                 run_generation(model, tokenizer, bench_prompt, greedy, 0, 24, false);
+
+                // Phase D3: Verify-row cost calibration (c_W)
+                const auto vc = model.calibrate_verify_cost();
+                std::printf("  [Verify-Row Cost Calibration (c_W)] base_ms=%.2fms | draft_ms=%.2fms (delta=%.3f)\n",
+                            vc.base_ms, vc.draft_ms, vc.draft_delta);
+                for (uint32_t k = 1u; k <= 3u; ++k) {
+                    const float be = (vc.c_w[k + 1] - 1.0f) + static_cast<float>(k) * vc.draft_delta;
+                    std::printf("      W=%u (K=%u): c_W=%.3f | break-even E[a] > %.3f\n",
+                                k + 1u, k, vc.c_w[k + 1], be);
+                }
+
+                // Run baseline + static Adapt+Suf first (bandit disabled for clean A/B)
+                sc.use_reflex_bandit = false;
+                model.set_spec_config(sc);
 
                 const auto r0 = run_generation(model, tokenizer, bench_prompt, greedy, 0, kBenchToks, false);
                 std::printf("  [Baseline K=0] %.2f tok/s\n", r0.tok_s);
@@ -981,6 +1024,39 @@ int main(int argc, char** argv) {
                             ras.tok_s, ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, ras.avg_uniq_exps, ras_hot_l023,
                             ras.avg_draft_ms, ras.avg_verify_ms,
                             ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
+
+                // Phase D3: ReflexBandit A/B
+                sc.use_reflex_bandit = true;
+                model.set_spec_config(sc);
+
+                const auto rbg = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
+                const auto bg  = model.reflex_bandit();
+                std::printf("  [ReflexBandit Greedy] %.2f tok/s (%.2fx) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=%llu/%llu/%llu/%llu\n",
+                            rbg.tok_s, rbg.tok_s / std::max(r0.tok_s, 1e-6),
+                            rbg.accept_rate, rbg.avg_emitted, rbg.avg_draft_k,
+                            static_cast<unsigned long long>(bg.arm_pulls[0]),
+                            static_cast<unsigned long long>(bg.arm_pulls[1]),
+                            static_cast<unsigned long long>(bg.arm_pulls[2]),
+                            static_cast<unsigned long long>(bg.arm_pulls[3]));
+
+                const auto rbs = run_generation(model, tokenizer, bench_prompt, stoch_bench, 3, kBenchToks, false);
+                const auto bs  = model.reflex_bandit();
+                std::printf("  [ReflexBandit Stoch ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=%llu/%llu/%llu/%llu\n",
+                            rbs.tok_s, rbs.accept_rate, rbs.avg_emitted, rbs.avg_draft_k,
+                            static_cast<unsigned long long>(bs.arm_pulls[0]),
+                            static_cast<unsigned long long>(bs.arm_pulls[1]),
+                            static_cast<unsigned long long>(bs.arm_pulls[2]),
+                            static_cast<unsigned long long>(bs.arm_pulls[3]));
+
+                const bool bandit_won =
+                    ((rbg.tok_s >= ra600.tok_s * 0.98) && (rbs.tok_s >= ras.tok_s)) ||
+                    ((rbg.tok_s + rbs.tok_s) >= (ra600.tok_s + ras.tok_s));
+                sc.use_reflex_bandit = bandit_won;
+                model.set_spec_config(sc);
+                std::printf("  [Bandit Select] %s (Greedy: %.2f vs %.2f | Stoch: %.2f vs %.2f tok/s)\n",
+                            bandit_won ? "ReflexBandit ON" : "Static AdaptK",
+                            rbg.tok_s, ra600.tok_s, rbs.tok_s, ras.tok_s);
+                best_s = std::max(best_s, rbg.tok_s);
 
                 model.set_turbo_tail_skip(true);
                 const auto rt = run_generation(model, tokenizer, bench_prompt, greedy, 3, kBenchToks, false);
@@ -1054,7 +1130,14 @@ int main(int argc, char** argv) {
 
                 if (line.front() == '/') {
                     if (line == "/help") {
-                        std::printf("[Commands] /effort [off|low|high] | /maxtok <N> | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                        std::printf("[Commands] /effort [off|low|high] | /maxtok <N> | /bandit | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                    } else if (line == "/bandit") {
+                        auto cur_sc = model.spec_config();
+                        cur_sc.use_reflex_bandit = !cur_sc.use_reflex_bandit;
+                        model.set_spec_config(cur_sc);
+                        model.reset_reflex_bandit();
+                        std::printf("[Bandit] ReflexBandit online tok/s controller: %s (state reset)\n",
+                                    cur_sc.use_reflex_bandit ? "ON" : "OFF");
                     } else if (line == "/maxtok") {
                         std::printf("[MaxTok] Current: %u (use /maxtok <64..8192>)\n", chat_max_tok);
                     } else if (line.rfind("/maxtok ", 0) == 0) {
@@ -1087,7 +1170,7 @@ int main(int argc, char** argv) {
                         const auto ps = model.ple_cache_stats();
                         const uint64_t ple_tot = ps.hits + ps.misses;
                         const double ple_pct = ple_tot > 0u ? (100.0 * ps.hits / ple_tot) : 0.0;
-                        std::printf("[Stats] VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | maxtok=%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | turbo=%s | spin=%uus\n",
+                        std::printf("[Stats] VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | maxtok=%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | bandit=%s | turbo=%s | spin=%uus",
                                     vf / GiB, vt / GiB, model.static_hot_expert_count(),
                                     chat_pos, model.config().max_seq_len, chat_max_tok,
                                     ps.direct_io ? "direct" : "mmap", ple_pct,
@@ -1095,8 +1178,19 @@ int main(int argc, char** argv) {
                                     static_cast<unsigned long long>(ple_tot),
                                     ps.capacity_rows,
                                     effort_name(cur_effort),
+                                    model.spec_config().use_reflex_bandit ? "ON" : "OFF",
                                     model.turbo_tail_skip() ? "ON" : "OFF",
                                     model.pool_spin_us());
+                        if (model.spec_config().use_reflex_bandit) {
+                            const auto& rb = model.reflex_bandit();
+                            std::printf(" | arms=%llu/%llu/%llu/%llu ema=%.0f%%",
+                                        static_cast<unsigned long long>(rb.arm_pulls[0]),
+                                        static_cast<unsigned long long>(rb.arm_pulls[1]),
+                                        static_cast<unsigned long long>(rb.arm_pulls[2]),
+                                        static_cast<unsigned long long>(rb.arm_pulls[3]),
+                                        rb.accept_ema * 100.0f);
+                        }
+                        std::printf("\n");
                     } else if (line == "/savehot") {
                         const bool ok = model.save_hot_freq_file(hot_freq_path);
                         std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
