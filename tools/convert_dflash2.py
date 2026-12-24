@@ -29,6 +29,7 @@ VERSION_ORACLE = 1
 DTYPE_FP32 = 0
 DTYPE_BF16 = 1
 DTYPE_Q8_0 = 2
+DTYPE_Q4_0 = 3
 
 RES_VRAM = 0
 RES_HOST_RAM = 1
@@ -83,7 +84,47 @@ def q8_0_bytes_to_fp32(raw_bytes: bytes, shape: Tuple[int, ...]) -> np.ndarray:
     return (d_f16 * qs).reshape(shape)
 
 
-def classify_tensor(name: str) -> Tuple[int, int]:
+def fp32_to_q4_0_bytes(arr_f32: np.ndarray) -> bytes:
+    """
+    Pack float32 tensor into GGML block_q4_0 format:
+      struct block_q4_0 { uint16_t d_fp16; uint8_t qs[16]; }; // 18 bytes
+    Matches ggml quantize_row_q4_0_ref:
+      amax_idx = argmax(|x|), max_signed = x[amax_idx]
+      d = max_signed / -8.0f (stored as IEEE-754 fp16)
+      id = (d != 0) ? 1.0f / d : 0.0f
+      xi = clip(int(x * id + 8.5f), 0, 15)
+      low nibble = element j (0..15), high nibble = element j + 16
+    """
+    assert arr_f32.shape[-1] % 32 == 0, f"Last dim {arr_f32.shape[-1]} not divisible by 32"
+    x = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1, 32)
+    n_blocks = x.shape[0]
+    amax_idx = np.argmax(np.abs(x), axis=1)
+    max_signed = x[np.arange(n_blocks), amax_idx]
+    d_f32 = max_signed / -8.0
+    d_f16 = d_f32.astype(np.float16)
+    d_eff = d_f16.astype(np.float32)
+    inv_d = np.where(d_eff != 0.0, 1.0 / d_eff, 0.0)[:, None]
+    q = np.clip((x * inv_d + 8.5).astype(np.int32), 0, 15).astype(np.uint8)
+    packed = q[:, :16] | (q[:, 16:] << 4)
+
+    out = np.empty((n_blocks, 18), dtype=np.uint8)
+    out[:, :2] = d_f16.view(np.uint16).view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:] = packed
+    return out.tobytes()
+
+
+def q4_0_bytes_to_fp32(raw_bytes: bytes, shape: Tuple[int, ...]) -> np.ndarray:
+    """Dequantize GGML block_q4_0 bytes back to float32."""
+    blocks = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(-1, 18)
+    d_f16 = blocks[:, :2].copy().view(np.float16).reshape(-1, 1).astype(np.float32)
+    qs = blocks[:, 2:]
+    lo = (qs & 0x0F).astype(np.float32) - 8.0
+    hi = ((qs >> 4) & 0x0F).astype(np.float32) - 8.0
+    out = np.concatenate([lo, hi], axis=1) * d_f16
+    return out.reshape(shape)
+
+
+def classify_tensor(name: str, quant_mode: str = "q8_0") -> Tuple[int, int]:
     """Return (dtype, residency) for each DFlash2 tensor name."""
     # Host-RAM BF16 codebooks (0 MiB VRAM)
     if name in (
@@ -98,9 +139,11 @@ def classify_tensor(name: str) -> Tuple[int, int]:
     ):
         return (DTYPE_BF16, RES_VRAM)
 
-    # VRAM Q8_0 heavy linear matrices (36 tensors)
+    # VRAM fc.weight stays Q8_0 in both q8_0 and q4_0 mixed-precision modes
     if name == "fc.weight":
         return (DTYPE_Q8_0, RES_VRAM)
+
+    # VRAM 35 transformer layer linears
     for suffix in (
         ".self_attn.q_proj.weight",
         ".self_attn.k_proj.weight",
@@ -111,7 +154,7 @@ def classify_tensor(name: str) -> Tuple[int, int]:
         ".mlp.down_proj.weight",
     ):
         if name.endswith(suffix):
-            return (DTYPE_Q8_0, RES_VRAM)
+            return (DTYPE_Q4_0 if quant_mode == "q4_0" else DTYPE_Q8_0, RES_VRAM)
 
     # VRAM FP32 norms, base_kernel, and selector hidden_projection
     if (
@@ -315,14 +358,18 @@ def run_dflash2_forward(
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <dflash2_dir>", file=sys.stderr)
-        return 1
+    import argparse
 
-    model_dir = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description="Convert DFlash2 safetensors to packed binary format.")
+    parser.add_argument("dflash2_dir", type=Path, help="Directory containing config.json and model.safetensors")
+    parser.add_argument("--quant", choices=["q8_0", "q4_0"], default="q8_0", help="Layer linear quantization format")
+    args = parser.parse_args()
+
+    model_dir: Path = args.dflash2_dir
+    quant_mode: str = args.quant
     cfg_path = model_dir / "config.json"
     st_path = model_dir / "model.safetensors"
-    out_model_path = model_dir / "dflash2_q8_0.bin"
+    out_model_path = model_dir / (f"dflash2_{quant_mode}.bin")
     out_oracle_path = model_dir / "dflash2_oracle.bin"
 
     with open(cfg_path, "r", encoding="utf-8") as f:
@@ -354,19 +401,28 @@ def main() -> int:
     weights_exact: Dict[str, np.ndarray] = {}
     weights_q8: Dict[str, np.ndarray] = {}
 
-    vram_bytes = {DTYPE_FP32: 0, DTYPE_BF16: 0, DTYPE_Q8_0: 0}
-    host_bytes = {DTYPE_FP32: 0, DTYPE_BF16: 0, DTYPE_Q8_0: 0}
-    counts = {(DTYPE_Q8_0, RES_VRAM): 0, (DTYPE_BF16, RES_VRAM): 0, (DTYPE_FP32, RES_VRAM): 0, (DTYPE_BF16, RES_HOST_RAM): 0}
+    vram_bytes = {DTYPE_FP32: 0, DTYPE_BF16: 0, DTYPE_Q8_0: 0, DTYPE_Q4_0: 0}
+    host_bytes = {DTYPE_FP32: 0, DTYPE_BF16: 0, DTYPE_Q8_0: 0, DTYPE_Q4_0: 0}
+    counts = {
+        (DTYPE_Q4_0, RES_VRAM): 0,
+        (DTYPE_Q8_0, RES_VRAM): 0,
+        (DTYPE_BF16, RES_VRAM): 0,
+        (DTYPE_FP32, RES_VRAM): 0,
+        (DTYPE_BF16, RES_HOST_RAM): 0,
+    }
 
     for name, (src_dtype, shape, raw) in raw_tensors.items():
         if src_dtype != "BF16":
             raise ValueError(f"Expected BF16 source tensor for {name}, got {src_dtype}")
-        dst_dtype, residency = classify_tensor(name)
+        dst_dtype, residency = classify_tensor(name, quant_mode)
         raw_u16 = np.frombuffer(raw, dtype=np.uint16).reshape(shape)
         f32 = bf16_to_fp32(raw_u16)
         weights_exact[name] = f32
 
-        if dst_dtype == DTYPE_Q8_0:
+        if dst_dtype == DTYPE_Q4_0:
+            payload = fp32_to_q4_0_bytes(f32)
+            weights_q8[name] = q4_0_bytes_to_fp32(payload, shape)
+        elif dst_dtype == DTYPE_Q8_0:
             payload = fp32_to_q8_0_bytes(f32)
             weights_q8[name] = q8_0_bytes_to_fp32(payload, shape)
         elif dst_dtype == DTYPE_BF16:
@@ -455,8 +511,10 @@ def main() -> int:
     host_total = sum(host_bytes.values())
     file_size = os.path.getsize(out_model_path)
 
-    print(f"\n=== Packed {out_model_path.name} ({num_tensors} tensors) ===")
+    print(f"\n=== Packed {out_model_path.name} ({num_tensors} tensors, quant={quant_mode}) ===")
     print(f"  File size     : {file_size / MiB:.2f} MiB ({file_size:,} bytes)")
+    if counts[(DTYPE_Q4_0, RES_VRAM)] > 0:
+        print(f"  VRAM Q4_0     : {counts[(DTYPE_Q4_0, RES_VRAM)]:2d} tensors | {vram_bytes[DTYPE_Q4_0] / MiB:7.2f} MiB")
     print(f"  VRAM Q8_0     : {counts[(DTYPE_Q8_0, RES_VRAM)]:2d} tensors | {vram_bytes[DTYPE_Q8_0] / MiB:7.2f} MiB")
     print(f"  VRAM BF16     : {counts[(DTYPE_BF16, RES_VRAM)]:2d} tensors | {vram_bytes[DTYPE_BF16] / MiB:7.2f} MiB")
     print(f"  VRAM FP32     : {counts[(DTYPE_FP32, RES_VRAM)]:2d} tensors | {vram_bytes[DTYPE_FP32] / MiB:7.2f} MiB")
@@ -489,43 +547,47 @@ def main() -> int:
         weights_q8, cfg, ctx_taps, block_emb, cand_ids, unary_logits, pos_anchor, anchor_tok
     )
 
-    orc_header = struct.pack(
-        ORACLE_HEADER_FMT,
-        MAGIC_ORACLE,
-        VERSION_ORACLE,
-        t_ctx,
-        b_size,
-        hidden,
-        n_taps,
-        sel_rank,
-        sel_top_k,
-        pos_anchor,
-        anchor_tok,
-        1,
-        0,
-        0,
-        0,
-        0,
-    )
-    with open(out_oracle_path, "wb") as f:
-        f.write(orc_header)
-        for arr in (
-            ctx_taps.astype("<f4"),
-            block_emb.astype("<f4"),
-            cand_ids.astype("<i4"),
-            unary_logits.astype("<f4"),
-            ex_ctx.astype("<f4"),
-            ex_hf.astype("<f4"),
-            ex_hs.astype("<f4"),
-            ex_sc.astype("<f4"),
-            ex_tok.astype("<i4"),
-            q8_ctx.astype("<f4"),
-            q8_hf.astype("<f4"),
-            q8_hs.astype("<f4"),
-            q8_sc.astype("<f4"),
-            q8_tok.astype("<i4"),
-        ):
-            f.write(np.ascontiguousarray(arr).tobytes())
+    if quant_mode == "q8_0":
+        orc_header = struct.pack(
+            ORACLE_HEADER_FMT,
+            MAGIC_ORACLE,
+            VERSION_ORACLE,
+            t_ctx,
+            b_size,
+            hidden,
+            n_taps,
+            sel_rank,
+            sel_top_k,
+            pos_anchor,
+            anchor_tok,
+            1,
+            0,
+            0,
+            0,
+            0,
+        )
+        with open(out_oracle_path, "wb") as f:
+            f.write(orc_header)
+            for arr in (
+                ctx_taps.astype("<f4"),
+                block_emb.astype("<f4"),
+                cand_ids.astype("<i4"),
+                unary_logits.astype("<f4"),
+                ex_ctx.astype("<f4"),
+                ex_hf.astype("<f4"),
+                ex_hs.astype("<f4"),
+                ex_sc.astype("<f4"),
+                ex_tok.astype("<i4"),
+                q8_ctx.astype("<f4"),
+                q8_hf.astype("<f4"),
+                q8_hs.astype("<f4"),
+                q8_sc.astype("<f4"),
+                q8_tok.astype("<i4"),
+            ):
+                f.write(np.ascontiguousarray(arr).tobytes())
+        print(f"  Oracle size   : {os.path.getsize(out_oracle_path):,} bytes")
+    else:
+        print(f"  (Keeping existing {out_oracle_path.name} untouched in --quant {quant_mode} mode)")
 
     def stats(name: str, exact: np.ndarray, q8: np.ndarray) -> None:
         diff = np.abs(exact - q8)
@@ -536,13 +598,13 @@ def main() -> int:
             f"rel_rmse={rel * 100.0:.3f}%"
         )
 
-    print(f"  Oracle size   : {os.path.getsize(out_oracle_path):,} bytes")
+    tag = "Q4" if quant_mode == "q4_0" else "Q8"
     stats("ctx_feat", ex_ctx, q8_ctx)
     stats("h_final", ex_hf, q8_hf)
     stats("h_sel", ex_hs, q8_hs)
     stats("sel_scores", ex_sc, q8_sc)
     print(f"  sel_tokens EX : {ex_tok.tolist()}")
-    print(f"  sel_tokens Q8 : {q8_tok.tolist()} ({int(np.sum(ex_tok == q8_tok))}/{len(ex_tok)} match)")
+    print(f"  sel_tokens {tag} : {q8_tok.tolist()} ({int(np.sum(ex_tok == q8_tok))}/{len(ex_tok)} match)")
     return 0
 
 

@@ -503,6 +503,7 @@ void TierLoader::load(const LoaderConfig& config) {
         check_cuda(cudaHostAlloc(&pinned_stage, stage_bytes, cudaHostAllocDefault), "cudaHostAlloc staging");
     }
 
+    size_t repacked_q8_count = 0;
     try {
         for (size_t i = 0; i < tensors_.size(); ++i) {
             TensorDescriptor& t  = tensors_[i];
@@ -512,17 +513,57 @@ void TierLoader::load(const LoaderConfig& config) {
                 auto* dst_dev = static_cast<uint8_t*>(vram_arena_) + tensor_arena_offset[i];
                 t.data        = dst_dev;
 
-                size_t   copied = 0;
-                uint64_t foff   = t.file_offset;
-                while (copied < t.nbytes) {
-                    const size_t chunk = std::min(t.nbytes - copied, stage_bytes);
-                    read_file_exact(sh.file_handle, foff, pinned_stage, chunk);
-                    check_cuda(
-                        cudaMemcpy(dst_dev + copied, pinned_stage, chunk, cudaMemcpyHostToDevice),
-                        "cudaMemcpy H2D Tier1_VRAM"
-                    );
-                    copied += chunk;
-                    foff   += chunk;
+                const bool repack_q8_soa =
+                    (t.dtype == GGML_TYPE_Q8_0) &&
+                    (t.ne[0] > 0) && ((t.ne[0] % 32) == 0) &&
+                    (t.ne[2] <= 1) && (t.ne[3] <= 1) &&
+                    (t.nbytes > 0) && ((t.nbytes % 34u) == 0u);
+
+                if (repack_q8_soa) {
+                    const size_t num_blocks = t.nbytes / 34u;
+                    std::vector<uint8_t> aos_tmp(t.nbytes);
+                    read_file_exact(sh.file_handle, t.file_offset, aos_tmp.data(), t.nbytes);
+
+                    if (t.nbytes <= stage_bytes) {
+                        auto* dst_qs = static_cast<uint8_t*>(pinned_stage);
+                        auto* dst_sc = reinterpret_cast<uint16_t*>(dst_qs + num_blocks * 32u);
+                        for (size_t b = 0; b < num_blocks; ++b) {
+                            const uint8_t* blk = aos_tmp.data() + b * 34u;
+                            std::memcpy(dst_sc + b, blk, sizeof(uint16_t));
+                            std::memcpy(dst_qs + b * 32u, blk + 2u, 32u);
+                        }
+                        check_cuda(
+                            cudaMemcpy(dst_dev, pinned_stage, t.nbytes, cudaMemcpyHostToDevice),
+                            "cudaMemcpy H2D Tier1_VRAM Q8_0 SoA"
+                        );
+                    } else {
+                        std::vector<uint8_t> soa_tmp(t.nbytes);
+                        auto* dst_qs = soa_tmp.data();
+                        auto* dst_sc = reinterpret_cast<uint16_t*>(dst_qs + num_blocks * 32u);
+                        for (size_t b = 0; b < num_blocks; ++b) {
+                            const uint8_t* blk = aos_tmp.data() + b * 34u;
+                            std::memcpy(dst_sc + b, blk, sizeof(uint16_t));
+                            std::memcpy(dst_qs + b * 32u, blk + 2u, 32u);
+                        }
+                        check_cuda(
+                            cudaMemcpy(dst_dev, soa_tmp.data(), t.nbytes, cudaMemcpyHostToDevice),
+                            "cudaMemcpy H2D Tier1_VRAM Q8_0 SoA"
+                        );
+                    }
+                    ++repacked_q8_count;
+                } else {
+                    size_t   copied = 0;
+                    uint64_t foff   = t.file_offset;
+                    while (copied < t.nbytes) {
+                        const size_t chunk = std::min(t.nbytes - copied, stage_bytes);
+                        read_file_exact(sh.file_handle, foff, pinned_stage, chunk);
+                        check_cuda(
+                            cudaMemcpy(dst_dev + copied, pinned_stage, chunk, cudaMemcpyHostToDevice),
+                            "cudaMemcpy H2D Tier1_VRAM"
+                        );
+                        copied += chunk;
+                        foff   += chunk;
+                    }
                 }
             } else if (t.tier == MemoryTier::Tier2_RAM) {
                 if (config.mmap_ram_tier) {
@@ -542,6 +583,11 @@ void TierLoader::load(const LoaderConfig& config) {
         }
         unload();
         throw;
+    }
+
+    if (repacked_q8_count > 0) {
+        std::printf("[TierLoader] Repacked %zu Tier-1 Q8_0 tensors to 16B-aligned SoA layout (0 extra VRAM)\n",
+                    repacked_q8_count);
     }
 
     if (pinned_stage) {

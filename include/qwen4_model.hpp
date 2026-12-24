@@ -100,7 +100,7 @@ struct VerifyCostProfile {
 };
 
 struct ReflexBandit {
-    static constexpr uint32_t kMaxArms = 6;    // K = 0, 1, 2, 3, 4, 5
+    static constexpr uint32_t kMaxArms = 6;    // K = 0..5
     static constexpr float    kGamma   = 0.9f;
 
     float    reward_mass[kMaxArms] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }; // S_K
@@ -228,6 +228,7 @@ public:
     [[nodiscard]] PleCacheStats ple_cache_stats() const noexcept { return ngram_prefetcher_.stats(); }
     float    self_test_static_hot_expert();
     void     self_test_strike2_kernels();
+    float    self_test_deltanet_replay_rollback();
 
 private:
     struct LayerWeights {
@@ -307,8 +308,6 @@ private:
     };
 
     struct StateSnapshot {
-        std::vector<float*>    d_conv_states;
-        std::vector<float*>    d_ssm_states;
         float*                 d_ple_ring = nullptr;
         std::array<int32_t, 3> token_hist{248044, 248044, 248044};
     };
@@ -496,6 +495,11 @@ private:
     bool     hot_promotions_enabled_ = true;
     uint64_t hot_decay_counter_      = 0;
 
+    // Strike E3.4: 1-slot pre-step DeltaNet snapshot + lightweight recurrence replay buffer
+    std::vector<float*> d_pre_dn_conv_;
+    std::vector<float*> d_pre_dn_ssm_;
+    std::vector<float*> d_dn_replay_qkv_in_;
+    std::vector<float*> d_dn_replay_ba_;
     std::array<StateSnapshot, kMaxDraftK> snapshots_{};
 
     std::array<std::array<VerifyGraphSet, 2>, kMaxVerifyBatch> verify_graphs_{};

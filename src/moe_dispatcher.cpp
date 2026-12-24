@@ -121,11 +121,10 @@ inline void vec_dot_iq3_s_q8_K_reg(
     const BlockQ8K* y1 = (M >= 2) ? y_ptrs[1] : nullptr;
     const BlockQ8K* y2 = (M >= 3) ? y_ptrs[2] : nullptr;
     const BlockQ8K* y3 = (M >= 4) ? y_ptrs[3] : nullptr;
+    const BlockQ8K* y4 = (M >= 5) ? y_ptrs[4] : nullptr;
+    const BlockQ8K* y5 = (M >= 6) ? y_ptrs[5] : nullptr;
 
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
-    float sum2 = 0.0f;
-    float sum3 = 0.0f;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f, sum4 = 0.0f, sum5 = 0.0f;
 
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t* blk    = w_row + static_cast<size_t>(b) * 110;
@@ -139,25 +138,24 @@ inline void vec_dot_iq3_s_q8_K_reg(
         __m256i a1 = _mm256_setzero_si256();
         __m256i a2 = _mm256_setzero_si256();
         __m256i a3 = _mm256_setzero_si256();
+        __m256i a4 = _mm256_setzero_si256();
+        __m256i a5 = _mm256_setzero_si256();
 
         for (int s = 0; s < 8; ++s) {
             const uint8_t sc_byte = scales[s >> 1];
             const uint8_t sc_nib  = (s & 1) ? (sc_byte >> 4) : (sc_byte & 0x0Fu);
             const __m256i vsc16   = _mm256_set1_epi16(static_cast<int16_t>(1 + 2 * static_cast<int>(sc_nib)));
-
-            const uint32_t qh_s = qh[s];
-            const uint8_t* qs_s = qs + s * 8;
-            const uint32_t g0   = g_cpu_iq3s_grid[qs_s[0] | ((qh_s & 0x01u) << 8)];
-            const uint32_t g1   = g_cpu_iq3s_grid[qs_s[1] | ((qh_s & 0x02u) << 7)];
-            const uint32_t g2   = g_cpu_iq3s_grid[qs_s[2] | ((qh_s & 0x04u) << 6)];
-            const uint32_t g3   = g_cpu_iq3s_grid[qs_s[3] | ((qh_s & 0x08u) << 5)];
-            const uint32_t g4   = g_cpu_iq3s_grid[qs_s[4] | ((qh_s & 0x10u) << 4)];
-            const uint32_t g5   = g_cpu_iq3s_grid[qs_s[5] | ((qh_s & 0x20u) << 3)];
-            const uint32_t g6   = g_cpu_iq3s_grid[qs_s[6] | ((qh_s & 0x40u) << 2)];
-            const uint32_t g7   = g_cpu_iq3s_grid[qs_s[7] | ((qh_s & 0x80u) << 1)];
-            const __m256i q3_u8 = _mm256_set_epi32(
-                static_cast<int>(g7), static_cast<int>(g6), static_cast<int>(g5), static_cast<int>(g4),
-                static_cast<int>(g3), static_cast<int>(g2), static_cast<int>(g1), static_cast<int>(g0)
+            const uint8_t* qs_s   = qs + s * 8;
+            const uint32_t qh_s   = qh[s];
+            const __m256i q3_u8   = _mm256_set_epi32(
+                static_cast<int>(g_cpu_iq3s_grid[qs_s[7] | ((qh_s & 0x80u) << 1)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs_s[6] | ((qh_s & 0x40u) << 2)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs_s[5] | ((qh_s & 0x20u) << 3)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs_s[4] | ((qh_s & 0x10u) << 4)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs_s[3] | ((qh_s & 0x08u) << 5)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs_s[2] | ((qh_s & 0x04u) << 6)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs_s[1] | ((qh_s & 0x02u) << 7)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs_s[0] | ((qh_s & 0x01u) << 8)])
             );
 
             uint32_t s32;
@@ -183,18 +181,30 @@ inline void vec_dot_iq3_s_q8_K_reg(
                 const __m256i yj = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y3[b].qs + y_off));
                 a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(q3_u8, _mm256_sign_epi8(yj, sgn_i8)), vsc16));
             }
+            if constexpr (M >= 5) {
+                const __m256i yj = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y4[b].qs + y_off));
+                a4 = _mm256_add_epi32(a4, _mm256_madd_epi16(_mm256_maddubs_epi16(q3_u8, _mm256_sign_epi8(yj, sgn_i8)), vsc16));
+            }
+            if constexpr (M >= 6) {
+                const __m256i yj = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y5[b].qs + y_off));
+                a5 = _mm256_add_epi32(a5, _mm256_madd_epi16(_mm256_maddubs_epi16(q3_u8, _mm256_sign_epi8(yj, sgn_i8)), vsc16));
+            }
         }
 
         sum0 += (db * y0[b].d) * static_cast<float>(hsum256_epi32(a0));
         if constexpr (M >= 2) sum1 += (db * y1[b].d) * static_cast<float>(hsum256_epi32(a1));
         if constexpr (M >= 3) sum2 += (db * y2[b].d) * static_cast<float>(hsum256_epi32(a2));
         if constexpr (M >= 4) sum3 += (db * y3[b].d) * static_cast<float>(hsum256_epi32(a3));
+        if constexpr (M >= 5) sum4 += (db * y4[b].d) * static_cast<float>(hsum256_epi32(a4));
+        if constexpr (M >= 6) sum5 += (db * y5[b].d) * static_cast<float>(hsum256_epi32(a5));
     }
 
     out[0] = sum0;
     if constexpr (M >= 2) out[1] = sum1;
     if constexpr (M >= 3) out[2] = sum2;
     if constexpr (M >= 4) out[3] = sum3;
+    if constexpr (M >= 5) out[4] = sum4;
+    if constexpr (M >= 6) out[5] = sum5;
 }
 
 template <int M>
@@ -397,19 +407,19 @@ inline void vec_dot_iq3_s_q8_K_m1_2rows(
             const __m256i yj = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y0[b].qs + s * 32));
 
             // Row 0
-            const uint8_t  sc_b0  = sc0[s >> 1];
-            const __m256i  vsc0   = _mm256_set1_epi16(static_cast<int16_t>(1 + 2 * static_cast<int>((s & 1) ? (sc_b0 >> 4) : (sc_b0 & 0x0Fu))));
-            const uint32_t qh_s0  = qh0[s];
-            const uint8_t* qs_s0  = qs0 + s * 8;
-            const __m256i  q3_0   = _mm256_set_epi32(
-                static_cast<int>(g_cpu_iq3s_grid[qs_s0[7] | ((qh_s0 & 0x80u) << 1)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s0[6] | ((qh_s0 & 0x40u) << 2)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s0[5] | ((qh_s0 & 0x20u) << 3)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s0[4] | ((qh_s0 & 0x10u) << 4)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s0[3] | ((qh_s0 & 0x08u) << 5)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s0[2] | ((qh_s0 & 0x04u) << 6)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s0[1] | ((qh_s0 & 0x02u) << 7)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s0[0] | ((qh_s0 & 0x01u) << 8)])
+            const uint8_t sc_b0 = sc0[s >> 1];
+            const __m256i vsc0  = _mm256_set1_epi16(static_cast<int16_t>(1 + 2 * static_cast<int>((s & 1) ? (sc_b0 >> 4) : (sc_b0 & 0x0Fu))));
+            const uint8_t* qs0s = qs0 + s * 8;
+            const uint32_t qh0s = qh0[s];
+            const __m256i q3_0  = _mm256_set_epi32(
+                static_cast<int>(g_cpu_iq3s_grid[qs0s[7] | ((qh0s & 0x80u) << 1)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs0s[6] | ((qh0s & 0x40u) << 2)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs0s[5] | ((qh0s & 0x20u) << 3)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs0s[4] | ((qh0s & 0x10u) << 4)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs0s[3] | ((qh0s & 0x08u) << 5)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs0s[2] | ((qh0s & 0x04u) << 6)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs0s[1] | ((qh0s & 0x02u) << 7)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs0s[0] | ((qh0s & 0x01u) << 8)])
             );
             uint32_t s32_0;
             std::memcpy(&s32_0, sg0 + s * 4, sizeof(uint32_t));
@@ -417,19 +427,19 @@ inline void vec_dot_iq3_s_q8_K_m1_2rows(
             const __m256i sgn0  = _mm256_or_si256(_mm256_cmpeq_epi8(sb0, kBitMask), kOnes);
 
             // Row 1
-            const uint8_t  sc_b1  = sc1[s >> 1];
-            const __m256i  vsc1   = _mm256_set1_epi16(static_cast<int16_t>(1 + 2 * static_cast<int>((s & 1) ? (sc_b1 >> 4) : (sc_b1 & 0x0Fu))));
-            const uint32_t qh_s1  = qh1[s];
-            const uint8_t* qs_s1  = qs1 + s * 8;
-            const __m256i  q3_1   = _mm256_set_epi32(
-                static_cast<int>(g_cpu_iq3s_grid[qs_s1[7] | ((qh_s1 & 0x80u) << 1)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s1[6] | ((qh_s1 & 0x40u) << 2)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s1[5] | ((qh_s1 & 0x20u) << 3)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s1[4] | ((qh_s1 & 0x10u) << 4)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s1[3] | ((qh_s1 & 0x08u) << 5)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s1[2] | ((qh_s1 & 0x04u) << 6)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s1[1] | ((qh_s1 & 0x02u) << 7)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s1[0] | ((qh_s1 & 0x01u) << 8)])
+            const uint8_t sc_b1 = sc1[s >> 1];
+            const __m256i vsc1  = _mm256_set1_epi16(static_cast<int16_t>(1 + 2 * static_cast<int>((s & 1) ? (sc_b1 >> 4) : (sc_b1 & 0x0Fu))));
+            const uint8_t* qs1s = qs1 + s * 8;
+            const uint32_t qh1s = qh1[s];
+            const __m256i q3_1  = _mm256_set_epi32(
+                static_cast<int>(g_cpu_iq3s_grid[qs1s[7] | ((qh1s & 0x80u) << 1)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs1s[6] | ((qh1s & 0x40u) << 2)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs1s[5] | ((qh1s & 0x20u) << 3)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs1s[4] | ((qh1s & 0x10u) << 4)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs1s[3] | ((qh1s & 0x08u) << 5)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs1s[2] | ((qh1s & 0x04u) << 6)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs1s[1] | ((qh1s & 0x02u) << 7)]),
+                static_cast<int>(g_cpu_iq3s_grid[qs1s[0] | ((qh1s & 0x01u) << 8)])
             );
             uint32_t s32_1;
             std::memcpy(&s32_1, sg1 + s * 4, sizeof(uint32_t));
@@ -615,14 +625,42 @@ inline void vec_dot_hybrid_dispatch(
         if (m == 2)      { vec_dot_iq3_s_q8_K_reg<2>(w_row, y_ptrs, n_blocks, out); return; }
         if (m == 3)      { vec_dot_iq3_s_q8_K_reg<3>(w_row, y_ptrs, n_blocks, out); return; }
         if (m == 4)      { vec_dot_iq3_s_q8_K_reg<4>(w_row, y_ptrs, n_blocks, out); return; }
+        if (m == 5)      { vec_dot_iq3_s_q8_K_reg<5>(w_row, y_ptrs, n_blocks, out); return; }
+        if (m == 6)      { vec_dot_iq3_s_q8_K_reg<6>(w_row, y_ptrs, n_blocks, out); return; }
+        if (m == 7) {
+            vec_dot_iq3_s_q8_K_reg<4>(w_row, y_ptrs, n_blocks, out);
+            vec_dot_iq3_s_q8_K_reg<3>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            return;
+        }
+        if (m == 8) {
+            vec_dot_iq3_s_q8_K_reg<4>(w_row, y_ptrs, n_blocks, out);
+            vec_dot_iq3_s_q8_K_reg<4>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            return;
+        }
     } else if (wtype == GGML_TYPE_IQ4_XS) {
         if (m == 2)      { vec_dot_iq4_xs_q8_K_reg<2>(w_row, y_ptrs, n_blocks, out); return; }
         if (m == 3)      { vec_dot_iq4_xs_q8_K_reg<3>(w_row, y_ptrs, n_blocks, out); return; }
         if (m == 4)      { vec_dot_iq4_xs_q8_K_reg<4>(w_row, y_ptrs, n_blocks, out); return; }
+        if (m >= 5 && m <= 8) {
+            vec_dot_iq4_xs_q8_K_reg<4>(w_row, y_ptrs, n_blocks, out);
+            if (m == 5) vec_dot_iq4_xs_q8_K_reg<1>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            else if (m == 6) vec_dot_iq4_xs_q8_K_reg<2>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            else if (m == 7) vec_dot_iq4_xs_q8_K_reg<3>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            else vec_dot_iq4_xs_q8_K_reg<4>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            return;
+        }
     } else if (wtype == GGML_TYPE_Q4_K) {
         if (m == 2)      { vec_dot_q4_K_q8_K_reg<2>(w_row, y_ptrs, n_blocks, out); return; }
         if (m == 3)      { vec_dot_q4_K_q8_K_reg<3>(w_row, y_ptrs, n_blocks, out); return; }
         if (m == 4)      { vec_dot_q4_K_q8_K_reg<4>(w_row, y_ptrs, n_blocks, out); return; }
+        if (m >= 5 && m <= 8) {
+            vec_dot_q4_K_q8_K_reg<4>(w_row, y_ptrs, n_blocks, out);
+            if (m == 5) vec_dot_q4_K_q8_K_reg<1>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            else if (m == 6) vec_dot_q4_K_q8_K_reg<2>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            else if (m == 7) vec_dot_q4_K_q8_K_reg<3>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            else vec_dot_q4_K_q8_K_reg<4>(w_row, y_ptrs + 4, n_blocks, out + 4);
+            return;
+        }
     }
     for (int j = 0; j < m; ++j) {
         traits->vec_dot(in_dim, &out[j], 0, w_row, 0, y_raw_ptrs[j], 0, 1);
@@ -1019,7 +1057,7 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch(
     const bool use_fused_half = (F % 256u == 0u) && (F <= 2048u) &&
                                 (qd_type == GGML_TYPE_Q8_K) && (n_tokens <= 8u);
     const size_t max_h_chunk  = (H + pool_.num_threads() - 1) / pool_.num_threads();
-    const bool   need_heap_dn = (max_h_chunk > 256u) || (total_evals > 48u);
+    const bool   need_heap_dn = (max_h_chunk > 256u) || (total_evals > 64u);
 
     if (!use_fused_half && batch_swiglu_.size() < static_cast<size_t>(total_evals) * F) {
         batch_swiglu_.resize(static_cast<size_t>(total_evals) * F);
@@ -1264,8 +1302,8 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch(
             const size_t r_end   = std::min<size_t>(H, r_begin + chunk);
             const size_t r_len   = r_end - r_begin;
 
-            const bool use_local_down = (r_len <= 256u && total_evals <= 48u);
-            alignas(64) float local_down[48][256];
+            const bool use_local_down = (r_len <= 256u && total_evals <= 64u);
+            alignas(64) float local_down[64][256];
 
             for (uint32_t idx = 0; idx < num_tasks; ++idx) {
                 const ExpertTask& tk  = tasks[idx];

@@ -119,23 +119,25 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
         ddr5_gbs = (static_cast<double>(total_t2_bytes) / 1e9) / best_s;
     }
 
-    // 3. Isolated single-layer MoE timing gate (N=1 vs N=3) + pass breakdown + 40-layer cold sweep + self-test
-    double moe_l0_n1_us = 0.0, moe_l0_n3_us = 0.0, moe_l0_p1_us = 0.0, moe_l0_p2_us = 0.0, moe_l0_err = 0.0;
+    // 3. Isolated single-layer MoE timing gate (N=1, N=3, N=5) + pass breakdown + 40-layer cold sweep + self-test
+    double moe_l0_n1_us = 0.0, moe_l0_n3_us = 0.0, moe_l0_n5_us = 0.0, moe_l0_p1_us = 0.0, moe_l0_p2_us = 0.0, moe_l0_err = 0.0;
     double moe_l24_n1_us = 0.0, moe_l24_n3_us = 0.0, moe_l24_p1_us = 0.0, moe_l24_p2_us = 0.0, moe_l24_err = 0.0;
     double cold_40l_ms = 0.0, cold_40l_p1_ms = 0.0, cold_40l_p2_ms = 0.0;
     double cold_40l_l023_ms = 0.0, cold_40l_l2439_ms = 0.0;
     {
         qwen4::MoEDispatcher disp(pool, 2048, 512, 8);
-        std::vector<float> x(3 * 2048, 0.01f);
-        std::vector<float> y(3 * 2048, 0.0f);
-        std::vector<float> y_ref(3 * 2048, 0.0f);
-        int32_t idx3[24] = {
+        std::vector<float> x(5 * 2048, 0.01f);
+        std::vector<float> y(5 * 2048, 0.0f);
+        std::vector<float> y_ref(5 * 2048, 0.0f);
+        int32_t idx3[40] = {
              3, 17, 42, 73, 105, 144, 199, 251,
              3, 17, 55, 73, 111, 144, 200, 251,
-             3, 29, 42, 73, 120, 144, 210, 251
+             3, 29, 42, 73, 120, 144, 210, 251,
+             3, 17, 42, 73, 130, 144, 220, 251,
+             3, 29, 55, 73, 140, 144, 230, 251
         };
-        float wt3[24];
-        for (int i = 0; i < 24; ++i) wt3[i] = 0.125f;
+        float wt3[40];
+        for (int i = 0; i < 40; ++i) wt3[i] = 0.125f;
 
         auto bench_layer = [&](uint32_t l, double& out_n1, double& out_n3,
                                double& out_p1, double& out_p2, double& out_err) {
@@ -164,18 +166,33 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
             out_p1 = p1_sum / kReps;
             out_p2 = p2_sum / kReps;
 
-            // Correctness self-test vs token-by-token reference
+            // Correctness self-test vs token-by-token reference (N=3)
             for (uint32_t t = 0; t < 3; ++t) {
                 disp.run_cpu_experts_direct(w, x.data() + t * 2048, idx3 + t * 8, wt3 + t * 8, 8, y_ref.data() + t * 2048);
             }
             double max_e = 0.0;
-            for (size_t i = 0; i < y.size(); ++i) {
+            for (size_t i = 0; i < 3u * 2048u; ++i) {
                 max_e = std::max(max_e, std::fabs(static_cast<double>(y[i]) - static_cast<double>(y_ref[i])));
             }
             out_err = max_e;
         };
         bench_layer(0,  moe_l0_n1_us,  moe_l0_n3_us,  moe_l0_p1_us,  moe_l0_p2_us,  moe_l0_err);
         bench_layer(24, moe_l24_n1_us, moe_l24_n3_us, moe_l24_p1_us, moe_l24_p2_us, moe_l24_err);
+        {
+            qwen4::LayerMoEWeights w0{
+                loader.find_tensor("blk.0.ffn_gate_exps.weight"),
+                loader.find_tensor("blk.0.ffn_up_exps.weight"),
+                loader.find_tensor("blk.0.ffn_down_exps.weight")
+            };
+            if (w0.gate_exps && w0.up_exps && w0.down_exps) {
+                disp.run_cpu_experts_batch(w0, x.data(), idx3, wt3, 5, y.data());
+                constexpr int kReps5 = 10;
+                const auto b0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < kReps5; ++r) disp.run_cpu_experts_batch(w0, x.data(), idx3, wt3, 5, y.data());
+                const auto b1 = std::chrono::steady_clock::now();
+                moe_l0_n5_us = std::chrono::duration<double, std::micro>(b1 - b0).count() / kReps5;
+            }
+        }
 
         // 40-Layer Cold MoE Sweep (N=3, 3x avg, GPU 100% idle)
         std::vector<qwen4::LayerMoEWeights> all_w;
@@ -234,8 +251,8 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
                 ddr5_gbs, min_cpu_k2_ms);
     std::printf("  K=2 Theoretical Bandwidth Ceiling      : %.1f tok/s (at 2.69 tok/rnd, 0 overhead)\n",
                 phys_tok_s);
-    std::printf("  Isolated MoE Gate (AVX2) blk.0  iq3_s  : N=1 %.0f us | N=3 %.0f us (P1=%.0f us P2=%.0f us)\n",
-                moe_l0_n1_us, moe_l0_n3_us, moe_l0_p1_us, moe_l0_p2_us);
+    std::printf("  Isolated MoE Gate (AVX2) blk.0  iq3_s  : N=1 %.0f us | N=3 %.0f us | N=5 %.0f us (P1=%.0f us P2=%.0f us)\n",
+                moe_l0_n1_us, moe_l0_n3_us, moe_l0_n5_us, moe_l0_p1_us, moe_l0_p2_us);
     std::printf("  Isolated MoE Gate (AVX2) blk.24 iq4_xs : N=1 %.0f us | N=3 %.0f us (P1=%.0f us P2=%.0f us)\n",
                 moe_l24_n1_us, moe_l24_n3_us, moe_l24_p1_us, moe_l24_p2_us);
     std::printf("  Projected 40-Layer MoE (24xL0+16xL24)  : %.1f ms\n", proj_40l_ms);
@@ -468,6 +485,45 @@ std::vector<int32_t> build_ascii_draft_vocab(
         add_id(id);
     }
 
+    // 3b. Dedicated pass for common English UTF-8 typography punctuation tokens (capped at +512)
+    static const std::string_view kTypoGlyphs[] = {
+        "\xE2\x80\x94", "\xE2\x80\x93", "\xE2\x80\x99", "\xE2\x80\x98", // — – ’ ‘
+        "\xE2\x80\x9C", "\xE2\x80\x9D", "\xE2\x80\xA6", "\xE2\x80\xA2", // “ ” … •
+        "\xE2\x86\x92", "\xC3\x97",     "\xC2\xB0",     "\xC2\xB1",     // → × ° ±
+        "\xE2\x82\xAC", "\xC2\xA3",     "\xE2\x84\xA2", "\xC2\xA9"      // € £ ™ ©
+    };
+    const uint32_t typo_end = std::min<uint32_t>(151936u, scan_end);
+    constexpr uint32_t kMaxTypoTokens = 512u;
+    uint32_t typo_added = 0u;
+    for (uint32_t id = 0u; id < typo_end && typo_added < kMaxTypoTokens; ++id) {
+        if (used[id]) continue;
+        const std::string s = tok.decode_token(static_cast<int32_t>(id));
+        if (s.empty()) continue;
+        bool ok = true;
+        bool has_typo = false;
+        for (size_t p = 0u; p < s.size(); ) {
+            const unsigned char c = static_cast<unsigned char>(s[p]);
+            if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') {
+                ++p;
+                continue;
+            }
+            bool matched = false;
+            for (std::string_view g : kTypoGlyphs) {
+                if (p + g.size() <= s.size() && std::memcmp(s.data() + p, g.data(), g.size()) == 0) {
+                    p += g.size();
+                    matched = true;
+                    has_typo = true;
+                    break;
+                }
+            }
+            if (!matched) { ok = false; break; }
+        }
+        if (ok && has_typo) {
+            add_id(id);
+            ++typo_added;
+        }
+    }
+
     // 4. Always include special control tokens [248000 .. vocab_size - 1]
     for (uint32_t id = kSpecialStart; id < vocab_size; ++id) {
         add_id(id);
@@ -481,8 +537,8 @@ std::vector<int32_t> build_ascii_draft_vocab(
             max_ascii_id = std::max(max_ascii_id, static_cast<uint32_t>(id));
         }
     }
-    std::printf("[DraftVocab] Indexed base=%zu (%u ASCII BPE + specials, max_ascii_id=%u) + 512 dynamic ctx slots\n",
-                ids.size(), ascii_added, max_ascii_id);
+    std::printf("[DraftVocab] Indexed base=%zu (%u ASCII BPE + %u typo + specials, max_id=%u) + 512 dynamic ctx slots\n",
+                ids.size(), ascii_added, typo_added, max_ascii_id);
     return ids;
 }
 
@@ -522,6 +578,44 @@ std::vector<int32_t> build_ranked_ascii_draft_vocab(
         }
     }
 
+    // Also add common UTF-8 English typography punctuation tokens within the first 128K BPE IDs
+    static const std::string_view kTypoGlyphs[] = {
+        "\xE2\x80\x94", "\xE2\x80\x93", "\xE2\x80\x99", "\xE2\x80\x98", // — – ’ ‘
+        "\xE2\x80\x9C", "\xE2\x80\x9D", "\xE2\x80\xA6", "\xE2\x80\xA2", // “ ” … •
+        "\xE2\x86\x92", "\xC3\x97",     "\xC2\xB0",     "\xC2\xB1",     // → × ° ±
+        "\xE2\x82\xAC", "\xC2\xA3",     "\xE2\x84\xA2", "\xC2\xA9"      // € £ ™ ©
+    };
+    const uint32_t typo_end = std::min<uint32_t>(131072u, scan_end);
+    uint32_t typo_added = 0u;
+    for (uint32_t id = 0u; id < typo_end; ++id) {
+        if (used[id]) continue;
+        const std::string s = tok.decode_token(static_cast<int32_t>(id));
+        if (s.empty()) continue;
+        bool ok = true;
+        bool has_typo = false;
+        for (size_t p = 0u; p < s.size(); ) {
+            const unsigned char c = static_cast<unsigned char>(s[p]);
+            if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') {
+                ++p;
+                continue;
+            }
+            bool matched = false;
+            for (std::string_view g : kTypoGlyphs) {
+                if (p + g.size() <= s.size() && std::memcmp(s.data() + p, g.data(), g.size()) == 0) {
+                    p += g.size();
+                    matched = true;
+                    has_typo = true;
+                    break;
+                }
+            }
+            if (!matched) { ok = false; break; }
+        }
+        if (ok && has_typo) {
+            add_id(id);
+            ++typo_added;
+        }
+    }
+
     // Always include special control tokens [248000 .. vocab_size - 1]
     for (uint32_t id = kSpecialStart; id < vocab_size; ++id) {
         add_id(id);
@@ -534,8 +628,8 @@ std::vector<int32_t> build_ranked_ascii_draft_vocab(
             max_ascii_id = std::max(max_ascii_id, static_cast<uint32_t>(id));
         }
     }
-    std::printf("[DraftVocab] Ranked base=%zu (%u ASCII BPE + specials, max_ascii_id=%u) + 512 dynamic ctx slots\n",
-                ids.size(), ascii_added, max_ascii_id);
+    std::printf("[DraftVocab] Ranked base=%zu (%u ASCII + %u typo + specials, max_id=%u) + 512 dynamic ctx slots\n",
+                ids.size(), ascii_added, typo_added, max_ascii_id);
     return ids;
 }
 
@@ -772,11 +866,12 @@ int main(int argc, char** argv) {
     } time_period_guard;
 #endif
     try {
-        bool        run_bench    = false;
-        bool        test_dflash2 = false;
-        bool        use_dflash2  = false;
-        uint32_t    max_seq_len  = 8192u;
-        std::string dflash2_path = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
+        bool        run_bench        = false;
+        bool        test_dflash2     = false;
+        bool        use_dflash2      = false;
+        bool        drafter_explicit = false;
+        uint32_t    max_seq_len      = 8192u;
+        std::string dflash2_path     = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
         std::filesystem::path shard1 =
             R"(D:\QWEN 4\UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf)";
 
@@ -791,7 +886,8 @@ int main(int argc, char** argv) {
                 test_dflash2 = true;
             } else if (arg == "--drafter" && i + 1 < argc) {
                 const std::string_view dv(argv[++i]);
-                use_dflash2 = (dv == "dflash2" || dv == "DFlash2");
+                use_dflash2      = (dv == "dflash2" || dv == "DFlash2");
+                drafter_explicit = true;
             } else if (arg == "--dflash2-path" && i + 1 < argc) {
                 dflash2_path = argv[++i];
             } else if (arg == "--ctx" && i + 1 < argc) {
@@ -800,6 +896,12 @@ int main(int argc, char** argv) {
             } else if (arg.rfind("--", 0) != 0) {
                 shard1 = std::filesystem::path(arg);
             }
+        }
+
+        if (!drafter_explicit && !test_dflash2 && std::filesystem::exists(dflash2_path)) {
+            use_dflash2 = true;
+            std::printf("[Engine] Auto-selected DFlash2 drafter (found '%s'; pass --drafter mtp to override)\n",
+                        dflash2_path.c_str());
         }
 
         if (test_dflash2) {
@@ -862,10 +964,11 @@ int main(int argc, char** argv) {
             model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 32768u));
         }
 
-        const uint32_t hot_budget_mib = use_dflash2 ? 520u : 480u;
+        const uint32_t hot_budget_mib = use_dflash2 ? 960u : 480u;
+        const uint32_t hot_min_free   = use_dflash2 ? 940u : 920u;
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
-            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(hot_budget_mib, 880u);
+            const uint32_t loaded_hot = model.build_static_iq3s_hot_cache(hot_budget_mib, hot_min_free);
             if (loaded_hot > 0u) {
                 const float hot_err = model.self_test_static_hot_expert();
                 std::printf("[SelfTest] GPU Static IQ3_S Expert: max_err=%.2e\n", hot_err);
@@ -972,6 +1075,9 @@ int main(int argc, char** argv) {
                 std::printf("[SelfTest] Multi-Turn Prefix Survival     : %s (ref=%d mt=%d pos=%u/%u)\n",
                             ok_mt ? "PASS" : "FAIL", tok_ref, tok_mt, pos_ref, pos_mt);
             }
+            const float rb_err = model.self_test_deltanet_replay_rollback();
+            std::printf("[SelfTest] DeltaNet 1-Slot Replay Rollback : %s (max_err=%.2e)\n",
+                        (rb_err >= 0.0f && rb_err < 1e-5f) ? "PASS" : "FAIL", rb_err);
         }
 
         if (model.drafter_available()) {
@@ -982,7 +1088,7 @@ int main(int argc, char** argv) {
             sc.shortlist_vocab   = 131072;
             sc.adaptive_k        = true;
             sc.use_suffix_draft  = true;
-            sc.use_reflex_bandit = true;
+            sc.use_reflex_bandit = !use_dflash2;
             sc.k2_conf_thresh    = 0.65f;
             sc.k3_conf_thresh    = 0.80f;
             sc.cum_conf_thresh   = 0.55f;
@@ -1129,7 +1235,7 @@ int main(int argc, char** argv) {
 
                 if (model.static_hot_expert_count() == 0u) {
                     model.save_hot_freq_file(hot_freq_path);
-                    model.build_static_iq3s_hot_cache(hot_budget_mib, 880u);
+                    model.build_static_iq3s_hot_cache(hot_budget_mib, hot_min_free);
                 }
 
                 const std::string edit_prompt =
@@ -1317,7 +1423,7 @@ int main(int argc, char** argv) {
                         const bool ok = model.save_hot_freq_file(hot_freq_path);
                         std::printf("[HotCache] %s '%s'\n", ok ? "Saved" : "Failed to save", hot_freq_path.c_str());
                         if (ok) {
-                            model.build_static_iq3s_hot_cache(hot_budget_mib, 880u);
+                            model.build_static_iq3s_hot_cache(hot_budget_mib, hot_min_free);
                         }
                     } else {
                         std::printf("[Unknown command] Type /help for commands.\n");

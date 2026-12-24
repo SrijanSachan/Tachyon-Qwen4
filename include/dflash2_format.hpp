@@ -9,6 +9,7 @@ enum class DFlash2Dtype : uint32_t {
     FP32 = 0,
     BF16 = 1,
     Q8_0 = 2,
+    Q4_0 = 3, // GGML block_q4_0: 18 bytes per 32 weights (uint16_t d_fp16 + 16 packed nibble bytes)
 };
 
 enum class DFlash2Residency : uint32_t {

@@ -399,7 +399,9 @@ void gpu_deltanet_recurrence_batch(
     bool         swap_ba,
     cudaStream_t stream,
     float*       d_snap3_ssm = nullptr,
-    float*       d_snap4_ssm = nullptr
+    float*       d_snap4_ssm = nullptr,
+    float*       d_snap5_ssm = nullptr,
+    float*       d_snap6_ssm = nullptr
 );
 
 // Phase 1C: In-place indexed Q6_K matvec for compact draft vocab + dynamic context rows
