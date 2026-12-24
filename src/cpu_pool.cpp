@@ -96,11 +96,14 @@ void PhysicalCorePool::worker_loop(size_t tid, CoreBinding binding) {
     uint64_t seen_epoch = 0;
     for (;;) {
         uint64_t cur = epoch_.load(std::memory_order_acquire);
-        const uint32_t spin_us = spin_wait_us_.load(std::memory_order_relaxed);
+        const uint32_t spin_us = park_hint_.load(std::memory_order_relaxed)
+                                     ? 0u
+                                     : spin_wait_us_.load(std::memory_order_relaxed);
         if (cur == seen_epoch && spin_us > 0u) {
             const auto spin_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
             uint32_t iter = 0;
             while (cur == seen_epoch) {
+                if (park_hint_.load(std::memory_order_relaxed)) break;
                 _mm_pause();
                 cur = epoch_.load(std::memory_order_acquire);
                 if (cur != seen_epoch) break;

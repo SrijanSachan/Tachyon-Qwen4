@@ -14,9 +14,16 @@ constexpr uint32_t kMaxGpuTopK = 64;
 // Strike E4.3: Invariant 16-byte device tree descriptor for lossless 2-branch speculative tree
 // inside existing W = 1..6 CUDA Graphs.
 struct VerifyTreeMeta {
-    uint8_t depth[6];         // Linear: {0,1,2,3,4,5} | 2-Branch (branch_b_idx = N-1): {0,1,...,N-2, 1}
-    uint8_t ancestor_mask[6]; // Linear: (1<<(t+1))-1  | Branch B (N-1): (1<<0) | (1<<(N-1))
-    int32_t branch_b_idx;     // 0 = linear chain (disabled) | N-1 (2..5) = Branch B leaf whose parent is node 0
+    uint8_t depth[6];         // Linear: {0,1,2,3,4,5} | 2-Branch: depth 1 for b1, depth 2 for b2
+    uint8_t ancestor_mask[6]; // Linear: (1<<(t+1))-1  | Branch B: b1 -> (1<<0)|(1<<b1), b2 -> (1<<0)|(1<<b1)|(1<<b2)
+    int32_t branch_b_idx;     // 0 = linear chain (disabled) | first Branch B slot index
+    int32_t branch_b_len;     // 0 = disabled | 1 or 2 tokens in Branch B starting at branch_b_idx
+};
+
+// Strike E5.1: 16B-aligned SoA Q8_1 activation buffer (replaces 36-byte AoS BlockQ8_1 to avoid misaligned int2/int4 loads).
+struct Q8_1SoA {
+    int8_t* qs = nullptr; // [batch_n * in_dim], 256B-aligned from cudaMalloc (every row/32B block is 16B-aligned)
+    float*  d  = nullptr; // [batch_n * (in_dim / 32)], 4B-aligned
 };
 
 void gpu_matvec(
@@ -556,6 +563,19 @@ void gpu_hc_up_gated_mix_presilu_batch(
     uint32_t     down_stride,
     uint32_t     batch_n,
     float        mix_scale,
+    cudaStream_t stream,
+    Q8_1SoA      d_branch_in_q8_out = {} // optional SoA Q8_1 emission (16B-aligned qs + float d)
+);
+
+void gpu_matvec_q8_0_soa_dp4a_batch(
+    const void*  d_weight_soa,
+    Q8_1SoA      d_x_q8,
+    float*       d_y_batch,
+    uint32_t     in_dim,
+    uint32_t     out_dim,
+    uint32_t     batch_n,
+    float        scale,
+    bool         accumulate,
     cudaStream_t stream
 );
 

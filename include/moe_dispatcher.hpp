@@ -121,6 +121,12 @@ struct BatchMoEStats {
     uint32_t unique_experts_eval = 0;
 };
 
+enum class MoESchedMode : uint8_t {
+    Auto     = 0,
+    RowTiled = 1,
+    L1Fused  = 2,
+};
+
 struct PassTimings {
     double pass1_us = 0.0; // Gate + Up + SwiGLU + Q8_K quantize (incl. barrier)
     double pass2_us = 0.0; // Down projection + deterministic router-order reduction
@@ -148,8 +154,13 @@ public:
     [[nodiscard]] const MappedStagingBuffer& staging() const noexcept { return staging_; }
     void set_pool_spin_us(uint32_t us) noexcept { pool_.set_spin_wait_us(us); }
     [[nodiscard]] uint32_t pool_spin_us() const noexcept { return pool_.spin_wait_us(); }
+    void set_pool_park_hint(bool park) noexcept { pool_.set_park_hint(park); }
     void set_turbo_tail_skip(bool enable) noexcept { turbo_tail_skip_ = enable; }
     [[nodiscard]] bool turbo_tail_skip() const noexcept { return turbo_tail_skip_; }
+    void set_sched_mode(MoESchedMode mode) noexcept { sched_mode_ = mode; }
+    [[nodiscard]] MoESchedMode sched_mode() const noexcept { return sched_mode_; }
+    static void set_default_sched_mode(MoESchedMode mode) noexcept;
+    [[nodiscard]] static MoESchedMode default_sched_mode() noexcept;
 
     // Runs one MoE layer with overlapped GPU (shared + hot experts) and 8-core AVX2 CPU (cold DDR5 experts).
     // Fuses: d_residual_inout += d_gpu_moe_out + cpu_partial_out.
@@ -186,6 +197,26 @@ public:
         PassTimings*           out_timings = nullptr
     );
 
+    BatchMoEStats run_cpu_experts_batch_rowtiled(
+        const LayerMoEWeights& weights,
+        const float*           hidden_in_batch,
+        const int32_t*         indices_batch,
+        const float*           weights_batch,
+        uint32_t               n_tokens,
+        float*                 out_accum_batch,
+        PassTimings*           out_timings = nullptr
+    );
+
+    BatchMoEStats run_cpu_experts_batch_l1_fused(
+        const LayerMoEWeights& weights,
+        const float*           hidden_in_batch,
+        const int32_t*         indices_batch,
+        const float*           weights_batch,
+        uint32_t               n_tokens,
+        float*                 out_accum_batch,
+        PassTimings*           out_timings = nullptr
+    );
+
 private:
     void compute_cold_experts_avx2(
         const LayerMoEWeights&      weights,
@@ -200,6 +231,7 @@ private:
     uint32_t            ffn_dim_    = 0;
     uint32_t            top_k_           = 0;
     bool                turbo_tail_skip_ = false;
+    MoESchedMode        sched_mode_      = MoESchedMode::Auto;
 
     MappedStagingBuffer staging_;
     HotExpertCache      hot_cache_;

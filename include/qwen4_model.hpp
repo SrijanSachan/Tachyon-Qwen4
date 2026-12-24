@@ -242,10 +242,18 @@ public:
     void set_hot_promotions_enabled(bool enabled) noexcept { hot_promotions_enabled_ = enabled; }
     void set_pool_spin_us(uint32_t us) noexcept { moe_.set_pool_spin_us(us); }
     [[nodiscard]] uint32_t pool_spin_us() const noexcept { return moe_.pool_spin_us(); }
+    void set_pool_park_hint(bool park) noexcept { moe_.set_pool_park_hint(park); }
     void set_turbo_tail_skip(bool enable) noexcept { moe_.set_turbo_tail_skip(enable); }
     [[nodiscard]] bool turbo_tail_skip() const noexcept { return moe_.turbo_tail_skip(); }
     void set_tree_spec_enabled(bool enable) noexcept { tree_spec_enabled_ = enable; }
     [[nodiscard]] bool tree_spec_enabled() const noexcept { return tree_spec_enabled_; }
+    void set_q8_dp4a_enabled(bool enable) noexcept {
+        if (q8_dp4a_enabled_ != enable) {
+            q8_dp4a_enabled_ = enable;
+            destroy_cuda_graphs();
+        }
+    }
+    [[nodiscard]] bool q8_dp4a_enabled() const noexcept { return q8_dp4a_enabled_; }
     void set_kv_format(bool use_k8v4, uint32_t hot_max_mib, uint32_t hot_min_free_mib);
     [[nodiscard]] bool is_k8v4_kv() const noexcept { return cfg_.kv_mode == KvCacheMode::K8V4; }
     [[nodiscard]] double qsa_kv_vram_mib() const noexcept { return static_cast<double>(qsa_kv_bytes_) / (1024.0 * 1024.0); }
@@ -269,10 +277,21 @@ public:
     float    self_test_gpu_topk_sparse_verify();
     float    self_test_fused_hc_kernel();
     float    self_test_k8v4_qsa();
+    struct Q8Dp4aSelfTestResult {
+        float  max_rel_err  = -1.0f;
+        double fp32_us[3]{};
+        double dp4a_us[3]{};
+        double fp32_gbs[3]{};
+        double dp4a_gbs[3]{};
+        bool   auto_enabled = false;
+    };
+    Q8Dp4aSelfTestResult self_test_q8_dp4a_vs_fp32();
     struct TreeSelfTestResult {
-        float logit_err = -1.0f;
-        float next_err  = -1.0f;
-        float dist_err  = -1.0f;
+        float logit_err    = -1.0f;
+        float next_err     = -1.0f;
+        float logit_err_b2 = -1.0f;
+        float next_err_b2  = -1.0f;
+        float dist_err     = -1.0f;
     };
     TreeSelfTestResult self_test_two_branch_tree();
 
@@ -420,7 +439,7 @@ private:
     );
 
     void restore_snapshot(uint32_t snap_idx);
-    void restore_snapshot_tree_branch_b(uint32_t branch_b_idx, uint32_t start_pos);
+    void restore_snapshot_tree_branch_b(uint32_t branch_b_idx, uint32_t branch_b_len, uint32_t start_pos);
 
     ModelConfig        cfg_;
     MoEDispatcher      moe_;
@@ -522,6 +541,8 @@ private:
     float*   d_batch_hc_down_260_   = nullptr;
     float*   d_batch_hc_up_4x_      = nullptr;
     float*   d_batch_branch_in_     = nullptr;
+    Q8_1SoA  d_batch_branch_in_q8_{};
+    bool     q8_dp4a_enabled_       = false;
     float*   d_batch_branch_out_    = nullptr;
     float*   d_batch_qkv_gate_      = nullptr;
     float*   d_batch_qkv_conv_      = nullptr;

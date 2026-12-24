@@ -804,12 +804,11 @@ __global__ void matvec_q8_0_fp32_widek_kernel(
     }
 }
 
-// Strike E4.1: Alignment-safe uint16_t + float2 vectorized Q6_K batch matvec.
+// Strike E5.1: Low-register-pressure alignment-safe uint16_t + float2 Q6_K batch matvec.
+// Processes one 32-weight sub-group at a time (2 live weights instead of 8) to eliminate register spills at B=4..6.
 // 4 warps/block (128 threads), 1 warp (32 lanes) per output row, ZERO __syncthreads().
-// Each warp processes 1 full block_q6_K (256 weights) per iteration:
-//   half_idx = lane >> 4 (0..1), l = lane & 15 (0..15, 2 bytes each via uint16_t __ldg).
 template <int B>
-__launch_bounds__(128, 4)
+__launch_bounds__(128)
 __global__ void matvec_q6_K_vec_batch_kernel(
     const uint8_t* __restrict__ W,
     const float*   __restrict__ x,
@@ -847,41 +846,50 @@ __global__ void matvec_q6_K_vec_batch_kernel(
         const uint16_t ql1_16 = __ldg(reinterpret_cast<const uint16_t*>(ql_h + 32u + 2u * l));
         const uint16_t qh0_16 = __ldg(reinterpret_cast<const uint16_t*>(qh_h + 2u * l));
 
-        const float s0 = static_cast<float>(__ldg(sc_h + is + 0u));
-        const float s2 = static_cast<float>(__ldg(sc_h + is + 2u));
-        const float s4 = static_cast<float>(__ldg(sc_h + is + 4u));
-        const float s6 = static_cast<float>(__ldg(sc_h + is + 6u));
+        const uint32_t ql0_a = ql0_16 & 0xFFu, ql0_b = ql0_16 >> 8;
+        const uint32_t ql1_a = ql1_16 & 0xFFu, ql1_b = ql1_16 >> 8;
+        const uint32_t qh0_a = qh0_16 & 0xFFu, qh0_b = qh0_16 >> 8;
+        const uint32_t base  = b * 256u + half_idx * 128u + 2u * l;
 
-        const uint32_t ql0_a = ql0_16 & 0xFFu;
-        const uint32_t ql1_a = ql1_16 & 0xFFu;
-        const uint32_t qh0_a = qh0_16 & 0xFFu;
-        const float w1_a = s0 * static_cast<float>(static_cast<int>((ql0_a & 0x0Fu) | ((qh0_a & 0x03u) << 4)) - 32);
-        const float w2_a = s2 * static_cast<float>(static_cast<int>((ql1_a & 0x0Fu) | (((qh0_a >> 2) & 0x03u) << 4)) - 32);
-        const float w3_a = s4 * static_cast<float>(static_cast<int>((ql0_a >> 4)    | (((qh0_a >> 4) & 0x03u) << 4)) - 32);
-        const float w4_a = s6 * static_cast<float>(static_cast<int>((ql1_a >> 4)    | (((qh0_a >> 6) & 0x03u) << 4)) - 32);
-
-        const uint32_t ql0_b = ql0_16 >> 8;
-        const uint32_t ql1_b = ql1_16 >> 8;
-        const uint32_t qh0_b = qh0_16 >> 8;
-        const float w1_b = s0 * static_cast<float>(static_cast<int>((ql0_b & 0x0Fu) | ((qh0_b & 0x03u) << 4)) - 32);
-        const float w2_b = s2 * static_cast<float>(static_cast<int>((ql1_b & 0x0Fu) | (((qh0_b >> 2) & 0x03u) << 4)) - 32);
-        const float w3_b = s4 * static_cast<float>(static_cast<int>((ql0_b >> 4)    | (((qh0_b >> 4) & 0x03u) << 4)) - 32);
-        const float w4_b = s6 * static_cast<float>(static_cast<int>((ql1_b >> 4)    | (((qh0_b >> 6) & 0x03u) << 4)) - 32);
-
-        const uint32_t base = b * 256u + half_idx * 128u + 2u * l;
-        #pragma unroll
-        for (int t = 0; t < B; ++t) {
-            const float* xt = x + static_cast<size_t>(t) * in_stride + base;
-            const float2 x0 = __ldg(reinterpret_cast<const float2*>(xt + 0u));
-            const float2 x1 = __ldg(reinterpret_cast<const float2*>(xt + 32u));
-            const float2 x2 = __ldg(reinterpret_cast<const float2*>(xt + 64u));
-            const float2 x3 = __ldg(reinterpret_cast<const float2*>(xt + 96u));
-            float b_acc = 0.0f;
-            b_acc = fmaf(w1_a, x0.x, fmaf(w1_b, x0.y, b_acc));
-            b_acc = fmaf(w2_a, x1.x, fmaf(w2_b, x1.y, b_acc));
-            b_acc = fmaf(w3_a, x2.x, fmaf(w3_b, x2.y, b_acc));
-            b_acc = fmaf(w4_a, x3.x, fmaf(w4_b, x3.y, b_acc));
-            acc[t] = fmaf(d, b_acc, acc[t]);
+        {
+            const float s0   = d * static_cast<float>(__ldg(sc_h + is + 0u));
+            const float w1_a = s0 * static_cast<float>(static_cast<int>((ql0_a & 0x0Fu) | ((qh0_a & 0x03u) << 4)) - 32);
+            const float w1_b = s0 * static_cast<float>(static_cast<int>((ql0_b & 0x0Fu) | ((qh0_b & 0x03u) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + static_cast<size_t>(t) * in_stride + base + 0u));
+                acc[t] = fmaf(w1_a, xv.x, fmaf(w1_b, xv.y, acc[t]));
+            }
+        }
+        {
+            const float s2   = d * static_cast<float>(__ldg(sc_h + is + 2u));
+            const float w2_a = s2 * static_cast<float>(static_cast<int>((ql1_a & 0x0Fu) | (((qh0_a >> 2) & 0x03u) << 4)) - 32);
+            const float w2_b = s2 * static_cast<float>(static_cast<int>((ql1_b & 0x0Fu) | (((qh0_b >> 2) & 0x03u) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + static_cast<size_t>(t) * in_stride + base + 32u));
+                acc[t] = fmaf(w2_a, xv.x, fmaf(w2_b, xv.y, acc[t]));
+            }
+        }
+        {
+            const float s4   = d * static_cast<float>(__ldg(sc_h + is + 4u));
+            const float w3_a = s4 * static_cast<float>(static_cast<int>((ql0_a >> 4) | (((qh0_a >> 4) & 0x03u) << 4)) - 32);
+            const float w3_b = s4 * static_cast<float>(static_cast<int>((ql0_b >> 4) | (((qh0_b >> 4) & 0x03u) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + static_cast<size_t>(t) * in_stride + base + 64u));
+                acc[t] = fmaf(w3_a, xv.x, fmaf(w3_b, xv.y, acc[t]));
+            }
+        }
+        {
+            const float s6   = d * static_cast<float>(__ldg(sc_h + is + 6u));
+            const float w4_a = s6 * static_cast<float>(static_cast<int>((ql1_a >> 4) | (((qh0_a >> 6) & 0x03u) << 4)) - 32);
+            const float w4_b = s6 * static_cast<float>(static_cast<int>((ql1_b >> 4) | (((qh0_b >> 6) & 0x03u) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + static_cast<size_t>(t) * in_stride + base + 96u));
+                acc[t] = fmaf(w4_a, xv.x, fmaf(w4_b, xv.y, acc[t]));
+            }
         }
     }
 
@@ -1155,7 +1163,8 @@ __global__ void qsa_attend_gated_dpos_kernel(
     const uint32_t t       = blockIdx.y;
     const uint32_t base_p  = d_start_pos[0];
     const bool     is_tree = (d_tree_meta && d_tree_meta->branch_b_idx > 0);
-    const uint32_t max_t   = is_tree ? static_cast<uint32_t>(d_tree_meta->branch_b_idx + 1) : (t + 1u);
+    const uint32_t b_span  = (d_tree_meta && d_tree_meta->branch_b_len > 1) ? static_cast<uint32_t>(d_tree_meta->branch_b_len) : 1u;
+    const uint32_t max_t   = is_tree ? (static_cast<uint32_t>(d_tree_meta->branch_b_idx) + b_span) : (t + 1u);
     const uint32_t seq_len = (base_p + max_t <= max_seq) ? (base_p + max_t) : max_seq;
     const uint8_t  amask   = is_tree ? d_tree_meta->ancestor_mask[t] : static_cast<uint8_t>((1u << (t + 1u)) - 1u);
     const uint32_t h       = blockIdx.x;
@@ -2865,7 +2874,7 @@ __global__ void hc_down_silu_q8_0_soa_batch_kernel(
     }
 }
 
-// Strike E4.1: Pre-SiLU'd HC up + gated mix (eliminates redundant expf() across all 512 blocks!)
+// Strike E5.1: Pre-SiLU'd HC up + gated mix with OPTIONAL inline Q8_1 quantization (0 extra launches!).
 __launch_bounds__(128, 4)
 __global__ void hc_up_gated_mix_q8_0_presilu_batch_kernel(
     const uint8_t* __restrict__ d_hc_up_q8_0,
@@ -2933,10 +2942,67 @@ __global__ void hc_up_gated_mix_q8_0_presilu_batch_kernel(
     }
 }
 
-// Strike E4.1: Alignment-safe uint16_t + float2 vectorized indexed Q6_K batch matvec (B=1..6).
-// 4 warps/block (128 threads), 1 warp (32 lanes) per output row, ZERO __syncthreads().
+// Strike E5.1: Ada sm_89 native __dp4a Q8_0 SoA x 16B-aligned Q8_1 SoA batch GEMV!
+// Both W_soa->qs and x_q8.qs are guaranteed 16B-aligned for every row and 32-element block.
 template <int B>
 __launch_bounds__(128, 4)
+__global__ void matvec_q8_0_soa_dp4a_batch_kernel(
+    const uint8_t* __restrict__ W_soa,
+    const int8_t*  __restrict__ x_q8_qs,
+    const float*   __restrict__ x_q8_d,
+    float*         __restrict__ y,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    float scale,
+    bool accumulate
+) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t row     = blockIdx.x * 4u + warp_id;
+    if (row >= out_dim) return;
+
+    const uint32_t blk_in_warp = lane >> 2; // 0..7
+    const uint32_t sub         = lane & 3u; // 0..3 (8 int8s = 2x int32 __dp4a per lane)
+    const uint32_t n_blocks    = in_dim >> 5;
+
+    const int8_t* row_qs = reinterpret_cast<const int8_t*>(W_soa) + static_cast<size_t>(row) * in_dim;
+    const __half* row_sc = reinterpret_cast<const __half*>(W_soa + static_cast<size_t>(out_dim) * in_dim)
+                           + static_cast<size_t>(row) * n_blocks;
+
+    float acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.0f;
+
+    for (uint32_t blk_i = blk_in_warp; blk_i < n_blocks; blk_i += 8u) {
+        const uint32_t elem_off = (blk_i << 5) + (sub << 3);
+        const float    d_w      = __half2float(__ldg(row_sc + blk_i));
+        const int2     wq2      = __ldg(reinterpret_cast<const int2*>(row_qs + elem_off));
+
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const int2  xq2  = __ldg(reinterpret_cast<const int2*>(x_q8_qs + static_cast<size_t>(t) * in_dim + elem_off));
+            const float xd   = __ldg(x_q8_d + static_cast<size_t>(t) * n_blocks + blk_i);
+            int idot = __dp4a(wq2.x, xq2.x, 0);
+            idot = __dp4a(wq2.y, xq2.y, idot);
+            acc[t] = fmaf(d_w * xd, static_cast<float>(idot), acc[t]);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < B; ++t) {
+        acc[t] = warp_reduce_sum(acc[t]);
+        if (lane == 0u) {
+            const float  val  = acc[t] * scale;
+            const size_t oidx = static_cast<size_t>(t) * out_dim + row;
+            y[oidx] = accumulate ? (y[oidx] + val) : val;
+        }
+    }
+}
+
+// Strike E5.1: Low-register-pressure indexed Q6_K batch matvec (B=1..6).
+// 4 warps/block (128 threads), 1 warp (32 lanes) per output row, ZERO __syncthreads().
+template <int B>
+__launch_bounds__(128)
 __global__ void matvec_q6_K_indexed_vec_batch_kernel(
     const uint8_t* __restrict__ W_q6_K,
     size_t                      row_stride_bytes,
@@ -2983,41 +3049,50 @@ __global__ void matvec_q6_K_indexed_vec_batch_kernel(
         const uint16_t ql1_16 = __ldg(reinterpret_cast<const uint16_t*>(ql_h + 32u + 2u * l));
         const uint16_t qh0_16 = __ldg(reinterpret_cast<const uint16_t*>(qh_h + 2u * l));
 
-        const float s0 = static_cast<float>(__ldg(sc_h + is + 0u));
-        const float s2 = static_cast<float>(__ldg(sc_h + is + 2u));
-        const float s4 = static_cast<float>(__ldg(sc_h + is + 4u));
-        const float s6 = static_cast<float>(__ldg(sc_h + is + 6u));
+        const uint32_t ql0_a = ql0_16 & 0xFFu, ql0_b = ql0_16 >> 8;
+        const uint32_t ql1_a = ql1_16 & 0xFFu, ql1_b = ql1_16 >> 8;
+        const uint32_t qh0_a = qh0_16 & 0xFFu, qh0_b = qh0_16 >> 8;
+        const uint32_t base  = b * 256u + half_idx * 128u + 2u * l;
 
-        const uint32_t ql0_a = ql0_16 & 0xFFu;
-        const uint32_t ql1_a = ql1_16 & 0xFFu;
-        const uint32_t qh0_a = qh0_16 & 0xFFu;
-        const float w1_a = s0 * static_cast<float>(static_cast<int>((ql0_a & 0x0Fu) | ((qh0_a & 0x03u) << 4)) - 32);
-        const float w2_a = s2 * static_cast<float>(static_cast<int>((ql1_a & 0x0Fu) | (((qh0_a >> 2) & 0x03u) << 4)) - 32);
-        const float w3_a = s4 * static_cast<float>(static_cast<int>((ql0_a >> 4)    | (((qh0_a >> 4) & 0x03u) << 4)) - 32);
-        const float w4_a = s6 * static_cast<float>(static_cast<int>((ql1_a >> 4)    | (((qh0_a >> 6) & 0x03u) << 4)) - 32);
-
-        const uint32_t ql0_b = ql0_16 >> 8;
-        const uint32_t ql1_b = ql1_16 >> 8;
-        const uint32_t qh0_b = qh0_16 >> 8;
-        const float w1_b = s0 * static_cast<float>(static_cast<int>((ql0_b & 0x0Fu) | ((qh0_b & 0x03u) << 4)) - 32);
-        const float w2_b = s2 * static_cast<float>(static_cast<int>((ql1_b & 0x0Fu) | (((qh0_b >> 2) & 0x03u) << 4)) - 32);
-        const float w3_b = s4 * static_cast<float>(static_cast<int>((ql0_b >> 4)    | (((qh0_b >> 4) & 0x03u) << 4)) - 32);
-        const float w4_b = s6 * static_cast<float>(static_cast<int>((ql1_b >> 4)    | (((qh0_b >> 6) & 0x03u) << 4)) - 32);
-
-        const uint32_t base = b * 256u + half_idx * 128u + 2u * l;
-        #pragma unroll
-        for (int t = 0; t < B; ++t) {
-            const float* xt = x + static_cast<size_t>(t) * in_dim + base;
-            const float2 x0 = __ldg(reinterpret_cast<const float2*>(xt + 0u));
-            const float2 x1 = __ldg(reinterpret_cast<const float2*>(xt + 32u));
-            const float2 x2 = __ldg(reinterpret_cast<const float2*>(xt + 64u));
-            const float2 x3 = __ldg(reinterpret_cast<const float2*>(xt + 96u));
-            float b_acc = 0.0f;
-            b_acc = fmaf(w1_a, x0.x, fmaf(w1_b, x0.y, b_acc));
-            b_acc = fmaf(w2_a, x1.x, fmaf(w2_b, x1.y, b_acc));
-            b_acc = fmaf(w3_a, x2.x, fmaf(w3_b, x2.y, b_acc));
-            b_acc = fmaf(w4_a, x3.x, fmaf(w4_b, x3.y, b_acc));
-            acc[t] = fmaf(d, b_acc, acc[t]);
+        {
+            const float s0   = d * static_cast<float>(__ldg(sc_h + is + 0u));
+            const float w1_a = s0 * static_cast<float>(static_cast<int>((ql0_a & 0x0Fu) | ((qh0_a & 0x03u) << 4)) - 32);
+            const float w1_b = s0 * static_cast<float>(static_cast<int>((ql0_b & 0x0Fu) | ((qh0_b & 0x03u) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + static_cast<size_t>(t) * in_dim + base + 0u));
+                acc[t] = fmaf(w1_a, xv.x, fmaf(w1_b, xv.y, acc[t]));
+            }
+        }
+        {
+            const float s2   = d * static_cast<float>(__ldg(sc_h + is + 2u));
+            const float w2_a = s2 * static_cast<float>(static_cast<int>((ql1_a & 0x0Fu) | (((qh0_a >> 2) & 0x03u) << 4)) - 32);
+            const float w2_b = s2 * static_cast<float>(static_cast<int>((ql1_b & 0x0Fu) | (((qh0_b >> 2) & 0x03u) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + static_cast<size_t>(t) * in_dim + base + 32u));
+                acc[t] = fmaf(w2_a, xv.x, fmaf(w2_b, xv.y, acc[t]));
+            }
+        }
+        {
+            const float s4   = d * static_cast<float>(__ldg(sc_h + is + 4u));
+            const float w3_a = s4 * static_cast<float>(static_cast<int>((ql0_a >> 4) | (((qh0_a >> 4) & 0x03u) << 4)) - 32);
+            const float w3_b = s4 * static_cast<float>(static_cast<int>((ql0_b >> 4) | (((qh0_b >> 4) & 0x03u) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + static_cast<size_t>(t) * in_dim + base + 64u));
+                acc[t] = fmaf(w3_a, xv.x, fmaf(w3_b, xv.y, acc[t]));
+            }
+        }
+        {
+            const float s6   = d * static_cast<float>(__ldg(sc_h + is + 6u));
+            const float w4_a = s6 * static_cast<float>(static_cast<int>((ql1_a >> 4) | (((qh0_a >> 6) & 0x03u) << 4)) - 32);
+            const float w4_b = s6 * static_cast<float>(static_cast<int>((ql1_b >> 4) | (((qh0_b >> 6) & 0x03u) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(x + static_cast<size_t>(t) * in_dim + base + 96u));
+                acc[t] = fmaf(w4_a, xv.x, fmaf(w4_b, xv.y, acc[t]));
+            }
         }
     }
 
@@ -3058,6 +3133,31 @@ void gpu_hc_down_silu_batch(
     gpu_silu_inplace_strided_batch(d_hc_down_out, (out_dim < 256u ? out_dim : 256u), out_dim, batch_n, stream);
 }
 
+__global__ void quantize_f32_to_q8_1_soa_batch_kernel(
+    const float* __restrict__ x,
+    int8_t*      __restrict__ out_qs,
+    float*       __restrict__ out_d,
+    uint32_t total_blocks
+) {
+    const uint32_t b    = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (b >= total_blocks) return;
+
+    const float v = __ldg(x + static_cast<size_t>(b) * 32u + lane);
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
+    }
+    const float d   = amax / 127.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    if (lane == 0u) out_d[b] = d;
+    out_qs[static_cast<size_t>(b) * 32u + lane] = static_cast<int8_t>(q);
+}
+
 void gpu_hc_up_gated_mix_presilu_batch(
     const void*  d_hc_up_weight,
     ggml_type    wtype,
@@ -3069,7 +3169,8 @@ void gpu_hc_up_gated_mix_presilu_batch(
     uint32_t     down_stride,
     uint32_t     batch_n,
     float        mix_scale,
-    cudaStream_t stream
+    cudaStream_t stream,
+    Q8_1SoA      d_branch_in_q8_out
 ) {
     if (wtype == GGML_TYPE_Q8_0 && hc_count == 4u && batch_n >= 1u && batch_n <= 8u) {
         dim3 grid((hidden_dim + 3u) / 4u, batch_n);
@@ -3078,9 +3179,40 @@ void gpu_hc_up_gated_mix_presilu_batch(
             d_hc_norm_4x, d_hc_down_silued, d_branch_in_out,
             hidden_dim, hc_count, down_stride, mix_scale
         );
+        if (d_branch_in_q8_out.qs && d_branch_in_q8_out.d && (hidden_dim % 32u == 0u)) {
+            const uint32_t total_blocks = batch_n * (hidden_dim >> 5);
+            const uint32_t qgrid        = (total_blocks + 3u) / 4u;
+            quantize_f32_to_q8_1_soa_batch_kernel<<<qgrid, 128u, 0, stream>>>(
+                d_branch_in_out, d_branch_in_q8_out.qs, d_branch_in_q8_out.d, total_blocks
+            );
+        }
         return;
     }
     throw std::runtime_error("gpu_hc_up_gated_mix_presilu_batch fallback not supported for this dtype/shape");
+}
+
+void gpu_matvec_q8_0_soa_dp4a_batch(
+    const void*  d_weight_soa,
+    Q8_1SoA      d_x_q8,
+    float*       d_y_batch,
+    uint32_t     in_dim,
+    uint32_t     out_dim,
+    uint32_t     batch_n,
+    float        scale,
+    bool         accumulate,
+    cudaStream_t stream
+) {
+    const uint32_t grid = (out_dim + 3u) / 4u;
+    const auto* w = static_cast<const uint8_t*>(d_weight_soa);
+    switch (batch_n) {
+        case 1: matvec_q8_0_soa_dp4a_batch_kernel<1><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 2: matvec_q8_0_soa_dp4a_batch_kernel<2><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 3: matvec_q8_0_soa_dp4a_batch_kernel<3><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 4: matvec_q8_0_soa_dp4a_batch_kernel<4><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 5: matvec_q8_0_soa_dp4a_batch_kernel<5><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 6: matvec_q8_0_soa_dp4a_batch_kernel<6><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        default: break;
+    }
 }
 
 void gpu_matvec_q6_K_indexed_rows_vec(
@@ -3432,7 +3564,8 @@ __global__ void qsa_attend_gated_dpos_k8v4_kernel(
     const uint32_t t       = blockIdx.y;
     const uint32_t base_p  = d_start_pos[0];
     const bool     is_tree = (d_tree_meta && d_tree_meta->branch_b_idx > 0);
-    const uint32_t max_t   = is_tree ? static_cast<uint32_t>(d_tree_meta->branch_b_idx + 1) : (t + 1u);
+    const uint32_t b_span  = (d_tree_meta && d_tree_meta->branch_b_len > 1) ? static_cast<uint32_t>(d_tree_meta->branch_b_len) : 1u;
+    const uint32_t max_t   = is_tree ? (static_cast<uint32_t>(d_tree_meta->branch_b_idx) + b_span) : (t + 1u);
     const uint32_t seq_len = (base_p + max_t <= max_seq) ? (base_p + max_t) : max_seq;
     const uint8_t  amask   = is_tree ? d_tree_meta->ancestor_mask[t] : static_cast<uint8_t>((1u << (t + 1u)) - 1u);
     const uint32_t h       = blockIdx.x;
@@ -3603,6 +3736,9 @@ __global__ void deltanet_conv_tree_batch_kernel(
     if (c >= 8192u) return;
 
     const int b_idx = d_tree_meta ? d_tree_meta->branch_b_idx : 0;
+    const int b_len = (d_tree_meta && b_idx > 0)
+                          ? ((d_tree_meta->branch_b_len > 0) ? d_tree_meta->branch_b_len : 1)
+                          : 0;
     const float w0 = rev_conv ? conv_w[c * 4u + 3u] : conv_w[c * 4u + 0u];
     const float w1 = rev_conv ? conv_w[c * 4u + 2u] : conv_w[c * 4u + 1u];
     const float w2 = rev_conv ? conv_w[c * 4u + 1u] : conv_w[c * 4u + 2u];
@@ -3616,10 +3752,16 @@ __global__ void deltanet_conv_tree_batch_kernel(
 
     for (uint32_t t = 0u; t < batch_n; ++t) {
         const float s3 = qkv_gate_batch[static_cast<size_t>(t) * 12288u + c];
-        if (b_idx > 0 && static_cast<int>(t) == b_idx) {
+        if (b_len > 0 && static_cast<int>(t) >= b_idx && static_cast<int>(t) < b_idx + b_len) {
             const float acc = n0_0 * w0 + n0_1 * w1 + n0_2 * w2 + s3 * w3;
             qkv_conv_out_batch[static_cast<size_t>(t) * 8192u + c] = acc / (1.0f + expf(-acc));
-            // Do NOT overwrite live conv_state for Branch B leaf
+            // Advance Branch B local history (for b2), NEVER mutating live conv_state
+            const float next0 = n0_1;
+            const float next1 = n0_2;
+            const float next2 = s3;
+            n0_0 = next0;
+            n0_1 = next1;
+            n0_2 = next2;
         } else {
             const float acc = st0 * w0 + st1 * w1 + st2 * w2 + s3 * w3;
             qkv_conv_out_batch[static_cast<size_t>(t) * 8192u + c] = acc / (1.0f + expf(-acc));
@@ -3798,13 +3940,21 @@ __global__ void deltanet_recurrence_tree_kernel(
         S_h[(row_base + r) * 128u + j] = s_reg[r];
     }
 
-    // Optional Branch B leaf (reads post-node-0 state, does NOT overwrite live S_h)
-    if (b_idx > 0 && static_cast<uint32_t>(b_idx) < batch_n && N0_h) {
+    // Optional Branch B path (1 or 2 tokens: reads post-node-0 state, does NOT overwrite live S_h)
+    const int b_len = (d_tree_meta && b_idx > 0)
+                          ? ((d_tree_meta->branch_b_len > 0) ? d_tree_meta->branch_b_len : 1)
+                          : 0;
+    if (b_len > 0 && static_cast<uint32_t>(b_idx) < batch_n && N0_h) {
         #pragma unroll
         for (uint32_t r = 0; r < 64u; ++r) {
             s_reg[r] = N0_h[(row_base + r) * 128u + j];
         }
-        run_step(static_cast<uint32_t>(b_idx));
+        const uint32_t b_end = (static_cast<uint32_t>(b_idx + b_len) <= batch_n)
+                                   ? static_cast<uint32_t>(b_idx + b_len)
+                                   : batch_n;
+        for (uint32_t tb = static_cast<uint32_t>(b_idx); tb < b_end; ++tb) {
+            run_step(tb);
+        }
     }
 }
 

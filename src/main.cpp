@@ -72,13 +72,18 @@ struct BenchRun {
     double               avg_draft_k     = 0.0;
     double               suffix_pct      = 0.0;
     uint64_t             tree_b2_hits    = 0u;
+    uint64_t             k_emitted[6]{};
+    double               k_ms[6]{};
+    uint64_t             k_rounds[6]{};
 };
 
-void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCorePool& pool) {
+qwen4::MoESchedMode probe_hardware_roofline(
+    const qwen4::TierLoader& loader, qwen4::PhysicalCorePool& pool, qwen4::MoESchedMode requested_mode
+) {
     // 1. Measure raw RTX 4050 VRAM read bandwidth directly on Tier-1 output.weight (~417 MB, >> 24 MB L2)
     double vram_gbs = 0.0;
-    double q6_n1_ms = 0.0, q6_n1_gbs = 0.0, q6_n4_ms = 0.0, q6_n4_gbs = 0.0;
-    double q8_n1_ms = 0.0, q8_n1_gbs = 0.0, q8_n4_ms = 0.0, q8_n4_gbs = 0.0;
+    double q6_n1_ms = 0.0, q6_n1_gbs = 0.0, q6_n4_ms = 0.0, q6_n4_gbs = 0.0, q6_n6_ms = 0.0, q6_n6_gbs = 0.0;
+    double q8_n1_ms = 0.0, q8_n1_gbs = 0.0, q8_n4_ms = 0.0, q8_n4_gbs = 0.0, q8_n6_ms = 0.0, q8_n6_gbs = 0.0;
     if (const auto* out_w = loader.find_tensor("output.weight"); out_w && out_w->data) {
         cudaStream_t st = nullptr;
         cudaStreamCreate(&st);
@@ -117,9 +122,13 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
 
         probe_mv(out_w, 1u, q6_n1_ms, q6_n1_gbs);
         probe_mv(out_w, 4u, q6_n4_ms, q6_n4_gbs);
-        if (const auto* q8_w = loader.find_tensor("blk.0.attn_qkv.weight"); q8_w && q8_w->data) {
+        probe_mv(out_w, 6u, q6_n6_ms, q6_n6_gbs);
+        const auto* q8_w = loader.find_tensor("blk.0.attn_qkv_gate.weight");
+        if (!q8_w) q8_w = loader.find_tensor("blk.0.attn_qkv.weight");
+        if (q8_w && q8_w->data) {
             probe_mv(q8_w, 1u, q8_n1_ms, q8_n1_gbs);
             probe_mv(q8_w, 4u, q8_n4_ms, q8_n4_gbs);
+            probe_mv(q8_w, 6u, q8_n6_ms, q8_n6_gbs);
         }
         cudaStreamDestroy(st);
     }
@@ -185,6 +194,8 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
     double moe_l24_n1_us = 0.0, moe_l24_n3_us = 0.0, moe_l24_p1_us = 0.0, moe_l24_p2_us = 0.0, moe_l24_err = 0.0;
     double cold_40l_ms = 0.0, cold_40l_p1_ms = 0.0, cold_40l_p2_ms = 0.0;
     double cold_40l_l023_ms = 0.0, cold_40l_l2439_ms = 0.0;
+    double sweep_row_ms = 0.0, sweep_l1_ms = 0.0, sweep_diff = 0.0;
+    qwen4::MoESchedMode selected_sched = qwen4::MoESchedMode::RowTiled;
     {
         qwen4::MoEDispatcher disp(pool, 2048, 512, 8);
         std::vector<float> x(5 * 2048, 0.01f);
@@ -282,7 +293,7 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
             for (int sw = 0; sw < kSweeps; ++sw) {
                 for (size_t li = 0; li < all_w.size(); ++li) {
                     qwen4::PassTimings pt{};
-                    disp.run_cpu_experts_batch(all_w[li], x.data(), idx3, wt3, 3, y.data(), &pt);
+                    disp.run_cpu_experts_batch_rowtiled(all_w[li], x.data(), idx3, wt3, 3, y.data(), &pt);
                     total_p1_us += pt.pass1_us;
                     total_p2_us += pt.pass2_us;
                     if (li < 24u) l023_us  += (pt.pass1_us + pt.pass2_us);
@@ -295,6 +306,37 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
             cold_40l_p2_ms    = (total_p2_us * 1e-3) / kSweeps;
             cold_40l_l023_ms  = (l023_us * 1e-3) / kSweeps;
             cold_40l_l2439_ms = (l2439_us * 1e-3) / kSweeps;
+            sweep_row_ms      = cold_40l_ms;
+
+            // E5.2 A/B: Compare L1Fused vs RowTiled on exact same 40-layer warm-RAM sweep
+            std::vector<float> y_row(3u * 2048u, 0.0f);
+            std::vector<float> y_l1(3u * 2048u, 0.0f);
+            double max_d = 0.0;
+            for (size_t li = 0; li < all_w.size(); ++li) {
+                disp.run_cpu_experts_batch_rowtiled(all_w[li], x.data(), idx3, wt3, 3, y_row.data());
+                disp.run_cpu_experts_batch_l1_fused(all_w[li], x.data(), idx3, wt3, 3, y_l1.data());
+                for (size_t i = 0; i < y_row.size(); ++i) {
+                    max_d = std::max(max_d, std::fabs(static_cast<double>(y_row[i]) - static_cast<double>(y_l1[i])));
+                }
+            }
+            sweep_diff = max_d;
+
+            const auto l0 = std::chrono::steady_clock::now();
+            for (int sw = 0; sw < kSweeps; ++sw) {
+                for (size_t li = 0; li < all_w.size(); ++li) {
+                    disp.run_cpu_experts_batch_l1_fused(all_w[li], x.data(), idx3, wt3, 3, y.data());
+                }
+            }
+            const auto l1 = std::chrono::steady_clock::now();
+            sweep_l1_ms = std::chrono::duration<double, std::milli>(l1 - l0).count() / kSweeps;
+
+            if (requested_mode == qwen4::MoESchedMode::Auto) {
+                selected_sched = (sweep_diff < 1e-9 && sweep_l1_ms < sweep_row_ms)
+                                     ? qwen4::MoESchedMode::L1Fused
+                                     : qwen4::MoESchedMode::RowTiled;
+            } else {
+                selected_sched = requested_mode;
+            }
         }
     }
 
@@ -309,11 +351,11 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
     std::printf("  RTX 4050 VRAM Read BW (output.weight)  : %.1f GB/s  -> 2.39 GB backbone floor = %.1f ms\n",
                 vram_gbs, min_gpu_k2_ms);
     if (q6_n1_ms > 0.0 || q8_n1_ms > 0.0) {
-        std::printf("    Q6_K output.weight GEMV              : N=1 %.2f ms (%.1f GB/s) | N=4 %.2f ms (%.1f GB/s)\n",
-                    q6_n1_ms, q6_n1_gbs, q6_n4_ms, q6_n4_gbs);
+        std::printf("    Q6_K output.weight GEMV              : N=1 %.2f ms (%.1f GB/s) | N=4 %.2f ms (%.1f GB/s) | N=6 %.2f ms (%.1f GB/s)\n",
+                    q6_n1_ms, q6_n1_gbs, q6_n4_ms, q6_n4_gbs, q6_n6_ms, q6_n6_gbs);
         if (q8_n1_ms > 0.0) {
-            std::printf("    Q8_0 blk.0.attn_qkv GEMV             : N=1 %.2f ms (%.1f GB/s) | N=4 %.2f ms (%.1f GB/s)\n",
-                        q8_n1_ms, q8_n1_gbs, q8_n4_ms, q8_n4_gbs);
+            std::printf("    Q8_0 blk.0.attn_qkv_gate GEMV        : N=1 %.2f ms (%.1f GB/s) | N=4 %.2f ms (%.1f GB/s) | N=6 %.2f ms (%.1f GB/s)\n",
+                        q8_n1_ms, q8_n1_gbs, q8_n4_ms, q8_n4_gbs, q8_n6_ms, q8_n6_gbs);
         }
     }
     std::printf("  Ryzen 7 DDR5 Read BW  (440 MB mmap)    : %.1f GB/s  -> 1.05 GB K=2 MoE floor  = %.1f ms\n",
@@ -327,8 +369,14 @@ void probe_hardware_roofline(const qwen4::TierLoader& loader, qwen4::PhysicalCor
     std::printf("  Projected 40-Layer MoE (24xL0+16xL24)  : %.1f ms\n", proj_40l_ms);
     std::printf("  40-Layer Warm-RAM MoE Sweep (N=3, 3x avg): %.1f ms (P1=%.1f P2=%.1f | L0-23=%.1f L24-39=%.1f)\n",
                 cold_40l_ms, cold_40l_p1_ms, cold_40l_p2_ms, cold_40l_l023_ms, cold_40l_l2439_ms);
+    if (sweep_row_ms > 0.0) {
+        std::printf("  40-Layer Warm-RAM MoE Sweep (N=3): rowtiled=%.1f ms | l1_fused=%.1f ms (diff=%.2e) -> selected=%s\n",
+                    sweep_row_ms, sweep_l1_ms, sweep_diff,
+                    (selected_sched == qwen4::MoESchedMode::L1Fused) ? "l1_fused" : "rowtiled");
+    }
     std::printf("  [SelfTest] CPU AVX2 Batch MoE N=3      : blk.0 max_err=%.2e | blk.24 max_err=%.2e\n",
                 moe_l0_err, moe_l24_err);
+    return selected_sched;
 }
 
 enum class EffortLevel { Off, Low, High };
@@ -497,6 +545,12 @@ BenchRun run_generation(
             tot_exps_acc   += sr.total_experts_sum;
             if (sr.used_suffix) ++suffix_rounds;
             if (sr.tree_b2_hit) ++out.tree_b2_hits;
+            {
+                const uint32_t kb = std::min<uint32_t>(sr.drafted_count, 5u);
+                out.k_emitted[kb] += sr.emitted_tokens.size();
+                out.k_ms[kb]      += sr.total_ms;
+                out.k_rounds[kb]  += 1u;
+            }
             ++rounds;
 
             bool keep_going = true;
@@ -826,8 +880,9 @@ static void run_chat_turn(
         auto prompt_ids = tokenizer.encode_chat_prompt(user_text);
         append_off_think(prompt_ids);
         cur_tok = model.prefill_with_mtp(prompt_ids, sampler, chat_pos, &prefill_ms);
-        std::printf("\n[Prefill: %zu tok (ctx=%u/%u) | %.1f ms | Adapt+Suf K<=%u]\nAssistant> ",
-                    prompt_ids.size(), chat_pos, model.config().max_seq_len, prefill_ms, draft_k);
+        std::printf("\n[Prefill: %zu tok (ctx=%u/%u) | %.1f ms | %s K<=%u]\nAssistant> ",
+                    prompt_ids.size(), chat_pos, model.config().max_seq_len, prefill_ms,
+                    model.spec_config().use_reflex_bandit ? "ReflexBandit" : "Adapt+Suf", draft_k);
         std::fflush(stdout);
     };
 
@@ -858,8 +913,9 @@ static void run_chat_turn(
             do_fresh_turn();
         } else {
             cur_tok = model.continue_prefill_with_mtp(delta, chat_pos, sampler, &prefill_ms);
-            std::printf("\n[Prefill: +%zu delta tok (ctx=%u/%u) | %.1f ms | Adapt+Suf K<=%u]\nAssistant> ",
-                        delta.size(), chat_pos, model.config().max_seq_len, prefill_ms, draft_k);
+            std::printf("\n[Prefill: +%zu delta tok (ctx=%u/%u) | %.1f ms | %s K<=%u]\nAssistant> ",
+                        delta.size(), chat_pos, model.config().max_seq_len, prefill_ms,
+                        model.spec_config().use_reflex_bandit ? "ReflexBandit" : "Adapt+Suf", draft_k);
             std::fflush(stdout);
         }
     }
@@ -1002,6 +1058,12 @@ int main(int argc, char** argv) {
         bool        run_bench        = false;
         bool        run_serve        = false;
         bool        no_selftest      = false;
+        bool        no_dp4a          = false;
+        bool        spin_explicit    = false;
+        uint32_t    spin_us          = 600u;
+        bool        use_large_pages  = false;
+        double      large_pages_gib  = 9.5;
+        qwen4::MoESchedMode moe_sched = qwen4::MoESchedMode::Auto;
         bool        test_dflash2     = false;
         bool        use_dflash2      = false;
         bool        drafter_explicit = false;
@@ -1016,7 +1078,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--help" || arg == "-h") {
-                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--serve] [--host ADDR] [--port N] [--no-selftest] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
+                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--serve] [--host ADDR] [--port N] [--no-selftest] [--no-dp4a] [--spin-us N] [--moe-sched auto|l1|row] [--large-pages] [--large-pages-gib F] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
                 return 0;
             } else if (arg == "--bench") {
                 run_bench = true;
@@ -1024,6 +1086,20 @@ int main(int argc, char** argv) {
                 run_serve = true;
             } else if (arg == "--no-selftest") {
                 no_selftest = true;
+            } else if (arg == "--no-dp4a") {
+                no_dp4a = true;
+            } else if (arg == "--spin-us" && i + 1 < argc) {
+                spin_us       = static_cast<uint32_t>(std::clamp<long>(std::strtol(argv[++i], nullptr, 10), 0L, 5000L));
+                spin_explicit = true;
+            } else if (arg == "--large-pages") {
+                use_large_pages = true;
+            } else if (arg == "--large-pages-gib" && i + 1 < argc) {
+                large_pages_gib = std::clamp(std::strtod(argv[++i], nullptr), 0.5, 20.0);
+            } else if (arg == "--moe-sched" && i + 1 < argc) {
+                const std::string_view ms(argv[++i]);
+                if (ms == "l1" || ms == "l1_fused") moe_sched = qwen4::MoESchedMode::L1Fused;
+                else if (ms == "row" || ms == "rowtiled") moe_sched = qwen4::MoESchedMode::RowTiled;
+                else moe_sched = qwen4::MoESchedMode::Auto;
             } else if (arg == "--host" && i + 1 < argc) {
                 serve_host = argv[++i];
             } else if (arg == "--port" && i + 1 < argc) {
@@ -1067,8 +1143,10 @@ int main(int argc, char** argv) {
         }
 
         qwen4::LoaderConfig lcfg{};
-        lcfg.shard_paths     = { shard1 };
-        lcfg.skip_blk40_vram = use_dflash2;
+        lcfg.shard_paths           = { shard1 };
+        lcfg.skip_blk40_vram       = use_dflash2;
+        lcfg.use_large_pages       = use_large_pages;
+        lcfg.large_pages_max_bytes = static_cast<size_t>(large_pages_gib * 1024.0 * 1024.0 * 1024.0);
 
         std::printf("[Engine] Loading Qwen4-35B-A3B shards...\n");
         qwen4::TierLoader loader;
@@ -1115,7 +1193,9 @@ int main(int argc, char** argv) {
         }
 
         const uint32_t hot_budget_mib = use_dflash2 ? 1050u : 480u;
-        const uint32_t hot_min_free   = use_dflash2 ? 1160u : 940u;
+        const uint32_t hot_min_free   = use_dflash2
+                                            ? ((kv_mode == qwen4::KvCacheMode::FP16) ? 1145u : 1160u)
+                                            : ((kv_mode == qwen4::KvCacheMode::FP16) ? 990u  : 940u);
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
             if (model.loaded_hot_freq_legacy_24()) {
@@ -1145,9 +1225,25 @@ int main(int argc, char** argv) {
 
         if (!no_selftest) {
         if (run_bench) {
-            probe_hardware_roofline(loader, pool);
+            const auto won_sched = probe_hardware_roofline(loader, pool, moe_sched);
+            qwen4::MoEDispatcher::set_default_sched_mode(won_sched);
+        } else if (moe_sched != qwen4::MoESchedMode::Auto) {
+            qwen4::MoEDispatcher::set_default_sched_mode(moe_sched);
         }
         model.self_test_strike2_kernels();
+        {
+            const auto dp = model.self_test_q8_dp4a_vs_fp32();
+            const bool dp_ok = (dp.max_rel_err >= 0.0f && dp.max_rel_err < 1e-2f);
+            const bool use_dp = (!no_dp4a && dp.auto_enabled);
+            model.set_q8_dp4a_enabled(use_dp);
+            std::printf("[SelfTest] Q8_0 SoA dp4a vs FP32      : %s (rel=%.2e | N=1 %.0f/%.0fus N=4 %.0f/%.0fus N=6 %.0f/%.0fus | N=4 %.1f/%.1f GB/s | active=%s)\n",
+                        dp_ok ? "PASS" : "FAIL", dp.max_rel_err,
+                        dp.fp32_us[0], dp.dp4a_us[0],
+                        dp.fp32_us[1], dp.dp4a_us[1],
+                        dp.fp32_us[2], dp.dp4a_us[2],
+                        dp.fp32_gbs[1], dp.dp4a_gbs[1],
+                        use_dp ? "dp4a" : "fp32");
+        }
         {
             const float hc_err = model.self_test_fused_hc_kernel();
             std::printf("[SelfTest] Fused HC Kernel              : %s (max_err=%.2e)\n",
@@ -1281,11 +1377,14 @@ int main(int argc, char** argv) {
         }
         {
             const auto tr = model.self_test_two_branch_tree();
-            const bool tr_ok = (tr.logit_err >= 0.0f && tr.logit_err < 1e-4f &&
-                                tr.next_err  >= 0.0f && tr.next_err  < 1e-4f &&
-                                tr.dist_err  >= 0.0f && tr.dist_err  < 1e-6f);
-            std::printf("[SelfTest] 2-Branch Tree Exactness       : %s (logit_err=%.2e next_err=%.2e dist_err=%.2e)\n",
-                        tr_ok ? "PASS" : "FAIL", tr.logit_err, tr.next_err, tr.dist_err);
+            const bool tr_ok = (tr.logit_err    >= 0.0f && tr.logit_err    < 1e-4f &&
+                                tr.next_err     >= 0.0f && tr.next_err     < 1e-4f &&
+                                tr.logit_err_b2 >= 0.0f && tr.logit_err_b2 < 1e-4f &&
+                                tr.next_err_b2  >= 0.0f && tr.next_err_b2  < 1e-4f &&
+                                tr.dist_err     >= 0.0f && tr.dist_err     < 1e-6f);
+            std::printf("[SelfTest] 2-Branch Tree Exactness       : %s (b1=%.2e/%.2e b2=%.2e/%.2e dist=%.2e)\n",
+                        tr_ok ? "PASS" : "FAIL",
+                        tr.logit_err, tr.next_err, tr.logit_err_b2, tr.next_err_b2, tr.dist_err);
         }
         } // !no_selftest
 
@@ -1297,12 +1396,12 @@ int main(int argc, char** argv) {
             sc.shortlist_vocab   = 131072;
             sc.adaptive_k        = true;
             sc.use_suffix_draft  = true;
-            sc.use_reflex_bandit = !use_dflash2;
+            sc.use_reflex_bandit = true;
             sc.k2_conf_thresh    = 0.65f;
             sc.k3_conf_thresh    = 0.80f;
             sc.cum_conf_thresh   = 0.55f;
             model.set_spec_config(sc);
-            model.set_pool_spin_us(600u);
+            model.set_pool_spin_us(spin_us);
 
             uint32_t best_k = use_dflash2 ? 5u : 3u;
             double   best_s = 0.0;
@@ -1376,6 +1475,14 @@ int main(int argc, char** argv) {
                             ra600.avg_misc_flt, ra600.avg_misc_gl,
                             ra600.avg_ple_q, ra600.avg_ple_sync, ra600.avg_ple_pend, ra600.avg_ple_fb,
                             ra600.avg_ple_sub_ms, ra600.avg_ple_wait_ms);
+                {
+                    std::printf("      -> per-K tok/s:");
+                    for (uint32_t k = 1u; k <= bench_k; ++k) {
+                        const double tps_k = (ra600.k_ms[k] > 0.0) ? ((ra600.k_emitted[k] * 1000.0) / ra600.k_ms[k]) : 0.0;
+                        std::printf(" K%u=%.1f(%llur)", k, tps_k, static_cast<unsigned long long>(ra600.k_rounds[k]));
+                    }
+                    std::printf("\n");
+                }
                 best_s = std::max(best_s, ra600.tok_s);
 
                 const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
@@ -1544,11 +1651,44 @@ int main(int argc, char** argv) {
                     std::printf("  [Bandit Select] %s (3-way avg: Bandit=%.2f vs Adapt+Suf=%.2f tok/s | Chat: %.2f vs %.2f)\n",
                                 final_bandit ? "ReflexBandit ON" : "Static Adapt+Suf",
                                 bandit_avg, adapt_avg, rcs.tok_s, rcs_ad.tok_s);
+
+                    // Strike E5.1: Cost-gated 2-Branch Tree A/B
+                    model.set_tree_spec_enabled(false);
+                    const auto r_toff = run_generation(model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false);
+                    model.set_tree_spec_enabled(true);
+                    const auto r_ton  = run_generation(model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false);
+                    std::printf("  [ChatStoch Tree OFF] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f)\n",
+                                r_toff.tok_s, r_toff.accept_rate, r_toff.avg_emitted, r_toff.avg_draft_k);
+                    std::printf("  [ChatStoch Tree ON ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f b2=%llu)\n",
+                                r_ton.tok_s, r_ton.accept_rate, r_ton.avg_emitted, r_ton.avg_draft_k,
+                                static_cast<unsigned long long>(r_ton.tree_b2_hits));
+
+                    // Strike E5.1: Worker spin-wait A/B (0 / 600 / 2000 us)
+                    auto sp_sc = final_sc;
+                    sp_sc.use_reflex_bandit = false;
+                    model.set_spec_config(sp_sc);
+                    const uint32_t spin_cands[3] = { 0u, 600u, 2000u };
+                    uint32_t best_spin = spin_us;
+                    double   best_spin_tps = 0.0;
+                    std::printf("  [Spin A/B (80t greedy)]");
+                    for (uint32_t su : spin_cands) {
+                        model.set_pool_spin_us(su);
+                        const auto rs = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, 80u, false);
+                        std::printf(" %uus=%.2f", su, rs.tok_s);
+                        if (rs.tok_s > best_spin_tps) {
+                            best_spin_tps = rs.tok_s;
+                            best_spin     = su;
+                        }
+                    }
+                    model.set_pool_spin_us(spin_explicit ? spin_us : best_spin);
+                    model.set_spec_config(final_sc);
+                    std::printf(" -> active=%uus%s\n", model.pool_spin_us(), spin_explicit ? " (CLI)" : "");
                 }
             }
 
-            std::printf("\n[Engine] Interactive chat ready | drafter=%s | Adapt+Suf K<=%u | ctx=%u | spin=%uus | hot=%u%s | type /help for commands\n",
+            std::printf("\n[Engine] Interactive chat ready | drafter=%s | %s K<=%u | ctx=%u | spin=%uus | hot=%u%s | type /help for commands\n",
                         use_dflash2 ? "DFlash2" : "MTP",
+                        model.spec_config().use_reflex_bandit ? "ReflexBandit" : "Adapt+Suf",
                         best_k, model.config().max_seq_len, model.pool_spin_us(),
                         model.static_hot_expert_count(),
                         run_bench ? "" : " (fast-boot; pass --bench for full suite)");

@@ -120,6 +120,8 @@ TierLoader& TierLoader::operator=(TierLoader&& other) noexcept {
         vram_arena_size_ = std::exchange(other.vram_arena_size_, 0);
         ram_arena_       = std::exchange(other.ram_arena_, nullptr);
         ram_arena_size_  = std::exchange(other.ram_arena_size_, 0);
+        lp_arena_        = std::exchange(other.lp_arena_, nullptr);
+        lp_arena_size_   = std::exchange(other.lp_arena_size_, 0);
         stats_           = std::exchange(other.stats_, LoaderStats{});
     }
     return *this;
@@ -139,6 +141,12 @@ void TierLoader::unload() noexcept {
         VirtualFree(ram_arena_, 0, MEM_RELEASE);
         ram_arena_      = nullptr;
         ram_arena_size_ = 0;
+    }
+
+    if (lp_arena_) {
+        VirtualFree(lp_arena_, 0, MEM_RELEASE);
+        lp_arena_      = nullptr;
+        lp_arena_size_ = 0;
     }
 
     for (auto& shard : shards_) {
@@ -590,6 +598,90 @@ void TierLoader::load(const LoaderConfig& config) {
     if (repacked_q8_count > 0) {
         std::printf("[TierLoader] Repacked %zu Tier-1 Q8_0 tensors to 16B-aligned SoA layout (0 extra VRAM)\n",
                     repacked_q8_count);
+    }
+
+    // Sprint E5.2: Opt-in Windows 2 MiB MEM_LARGE_PAGES arena for hot Tier-2 MoE tensors
+    if (config.use_large_pages && config.mmap_ram_tier && config.large_pages_max_bytes > 0) {
+        auto enable_lock_mem_priv = []() -> bool {
+            HANDLE token = nullptr;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+                return false;
+            }
+            LUID luid{};
+            if (!LookupPrivilegeValueA(nullptr, "SeLockMemoryPrivilege", &luid)) {
+                CloseHandle(token);
+                return false;
+            }
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount           = 1;
+            tp.Privileges[0].Luid       = luid;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            const BOOL ok = AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+            const DWORD err = GetLastError();
+            CloseHandle(token);
+            return ok && err == ERROR_SUCCESS;
+        };
+
+        const size_t lp_min = GetLargePageMinimum();
+        if (lp_min == 0 || !enable_lock_mem_priv()) {
+            const DWORD err = GetLastError();
+            std::printf("[TierLoader] Large Pages unavailable (err=%lu; grant 'Lock pages in memory' in secpol.msc and reboot) -> using read-only mmap\n",
+                        static_cast<unsigned long>(err));
+        } else {
+            // Collect Tier-2 tensors ordered by layer index (blk.0..23 first, then blk.24..39)
+            std::vector<std::pair<int, size_t>> order;
+            order.reserve(tensors_.size());
+            for (size_t i = 0; i < tensors_.size(); ++i) {
+                if (tensors_[i].tier != MemoryTier::Tier2_RAM || !tensors_[i].data) continue;
+                int layer_idx = 9999;
+                if (tensors_[i].name.rfind("blk.", 0) == 0) {
+                    layer_idx = std::atoi(tensors_[i].name.c_str() + 4);
+                }
+                order.emplace_back(layer_idx, i);
+            }
+            std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
+
+            std::vector<std::pair<size_t, size_t>> chosen; // (tensor_idx, offset)
+            size_t cursor = 0;
+            for (const auto& kv : order) {
+                const TensorDescriptor& t = tensors_[kv.second];
+                const size_t off = align_up(cursor, 64);
+                if (off + t.nbytes > config.large_pages_max_bytes) break;
+                chosen.emplace_back(kv.second, off);
+                cursor = off + t.nbytes;
+            }
+
+            if (!chosen.empty()) {
+                const size_t alloc_bytes = align_up(cursor, lp_min);
+                void* arena = VirtualAlloc(nullptr, alloc_bytes, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+                if (!arena) {
+                    const DWORD err = GetLastError();
+                    std::printf("[TierLoader] Large Pages unavailable (err=%lu; grant 'Lock pages in memory' in secpol.msc and reboot) -> using read-only mmap\n",
+                                static_cast<unsigned long>(err));
+                } else {
+                    lp_arena_      = arena;
+                    lp_arena_size_ = alloc_bytes;
+                    size_t copied_bytes = 0;
+                    for (const auto& co : chosen) {
+                        TensorDescriptor& t = tensors_[co.first];
+                        uint8_t* dst = static_cast<uint8_t*>(lp_arena_) + co.second;
+                        std::memcpy(dst, t.data, t.nbytes);
+                        t.data = dst;
+                        copied_bytes += t.nbytes;
+                    }
+                    stats_.large_page_bytes = copied_bytes;
+                    stats_.large_page_count = chosen.size();
+                    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                    const double rem_gib = (stats_.ram_bytes > copied_bytes)
+                                               ? static_cast<double>(stats_.ram_bytes - copied_bytes) / kGiB
+                                               : 0.0;
+                    std::printf("[TierLoader] Tier-2 Large Pages (2 MiB): %.2f GiB (%zu tensors) | remaining %.2f GiB on read-only mmap\n",
+                                static_cast<double>(copied_bytes) / kGiB, chosen.size(), rem_gib);
+                }
+            }
+        }
     }
 
     if (pinned_stage) {

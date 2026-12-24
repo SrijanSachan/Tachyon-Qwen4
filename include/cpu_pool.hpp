@@ -34,6 +34,11 @@ public:
     // Configurable idle spin window in microseconds before workers park via epoch_.wait().
     void set_spin_wait_us(uint32_t us) noexcept { spin_wait_us_.store(us, std::memory_order_relaxed); }
     [[nodiscard]] uint32_t spin_wait_us() const noexcept { return spin_wait_us_.load(std::memory_order_relaxed); }
+    void set_spin_us(uint32_t us) noexcept { set_spin_wait_us(us); }
+
+    // Phase-aware parking hint: when true (e.g. during LM head / drafting), workers park immediately.
+    void set_park_hint(bool park_immediately) noexcept { park_hint_.store(park_immediately, std::memory_order_relaxed); }
+    [[nodiscard]] bool park_hint() const noexcept { return park_hint_.load(std::memory_order_relaxed); }
 
 private:
     struct CoreBinding {
@@ -57,6 +62,7 @@ private:
     alignas(64) std::atomic<uint64_t> barrier_gen_{0};
     alignas(64) std::atomic<bool>     stop_{false};
     alignas(64) std::atomic<uint32_t> spin_wait_us_{0};
+    alignas(64) std::atomic<bool>     park_hint_{false};
 };
 
 } // namespace qwen4

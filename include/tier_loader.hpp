@@ -64,6 +64,10 @@ struct LoaderConfig {
     // Sprint E2.3: Skip uploading blk.40.* (Layer-40 MTP) to Tier-1 VRAM when using DFlash2 drafter.
     bool skip_blk40_vram = false;
 
+    // Sprint E5.2: Opt-in Windows 2 MiB MEM_LARGE_PAGES arena for hot Tier-2 MoE layers (blk.0..23 first).
+    bool   use_large_pages       = false;
+    size_t large_pages_max_bytes = static_cast<size_t>(9.5 * 1024.0 * 1024.0 * 1024.0);
+
     // Optional override for tensor-to-tier routing.
     TierClassifierFn classifier = nullptr;
 };
@@ -75,9 +79,11 @@ struct LoaderStats {
     size_t vram_tensors  = 0;
     size_t ram_tensors   = 0;
     size_t nvme_tensors  = 0;
-    bool   ram_locked    = false;
-    bool   ram_mmap      = false;
-    bool   nvme_direct   = false;
+    bool   ram_locked        = false;
+    bool   ram_mmap          = false;
+    bool   nvme_direct       = false;
+    size_t large_page_bytes  = 0;
+    size_t large_page_count  = 0;
 };
 
 class TierLoader {
@@ -133,6 +139,9 @@ private:
 
     void*       ram_arena_       = nullptr;
     size_t      ram_arena_size_  = 0;
+
+    void*       lp_arena_        = nullptr;
+    size_t      lp_arena_size_   = 0;
 
     LoaderStats stats_{};
 };
