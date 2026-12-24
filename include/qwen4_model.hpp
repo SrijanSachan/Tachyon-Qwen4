@@ -246,6 +246,9 @@ public:
     [[nodiscard]] bool turbo_tail_skip() const noexcept { return moe_.turbo_tail_skip(); }
     void set_tree_spec_enabled(bool enable) noexcept { tree_spec_enabled_ = enable; }
     [[nodiscard]] bool tree_spec_enabled() const noexcept { return tree_spec_enabled_; }
+    void set_kv_format(bool use_k8v4, uint32_t hot_max_mib, uint32_t hot_min_free_mib);
+    [[nodiscard]] bool is_k8v4_kv() const noexcept { return cfg_.kv_mode == KvCacheMode::K8V4; }
+    [[nodiscard]] double qsa_kv_vram_mib() const noexcept { return static_cast<double>(qsa_kv_bytes_) / (1024.0 * 1024.0); }
 
     // Strike #1 / E3.5: Static all-40-layer VRAM Hot-Expert Cache (blk.0..23 IQ3_S + blk.24..39 IQ4_XS)
     static constexpr uint32_t kHotLayerLimit  = 40u;
@@ -467,6 +470,8 @@ private:
     std::vector<half*>    d_k8_s_;
     std::vector<uint8_t*> d_v4_q_;
     std::vector<half*>    d_v4_s_;
+    size_t                qsa_layer_count_ = 0u;
+    size_t                qsa_kv_bytes_    = 0u;
 
     float*   d_ple_embd_      = nullptr;
     float*   d_ple_k_8192_    = nullptr;

@@ -428,6 +428,8 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
     }
 
     if (qsa_layer_count > 0u) {
+        qsa_layer_count_ = qsa_layer_count;
+        qsa_kv_bytes_    = qsa_kv_bytes;
         const double fp16_bytes = static_cast<double>(qsa_layer_count) * static_cast<double>(cfg_.max_seq_len) * 2.0 * 2.0 * 256.0 * sizeof(half);
         const double cur_mib    = static_cast<double>(qsa_kv_bytes) / (1024.0 * 1024.0);
         const double saved_mib  = std::max(0.0, fp16_bytes - static_cast<double>(qsa_kv_bytes)) / (1024.0 * 1024.0);
@@ -545,6 +547,57 @@ Qwen4Model::~Qwen4Model() {
     if (snap_stream_)       { cudaStreamDestroy(snap_stream_);      snap_stream_       = nullptr; }
     if (batch_stage_event_) { cudaEventDestroy(batch_stage_event_); batch_stage_event_ = nullptr; }
     if (stream_)            { cudaStreamDestroy(stream_);           stream_ = nullptr; }
+}
+
+void Qwen4Model::set_kv_format(bool use_k8v4, uint32_t hot_max_mib, uint32_t hot_min_free_mib) {
+    const KvCacheMode target = use_k8v4 ? KvCacheMode::K8V4 : KvCacheMode::FP16;
+    if (cfg_.kv_mode == target) {
+        return;
+    }
+
+    check_cuda_m(cudaStreamSynchronize(stream_), "sync set_kv_format");
+    destroy_cuda_graphs();
+    clear_static_hot_cache();
+
+    for (auto*& p : d_k_caches_) free_dev(p);
+    for (auto*& p : d_v_caches_) free_dev(p);
+    for (auto*& p : d_k8_q_)     free_dev(p);
+    for (auto*& p : d_k8_s_)     free_dev(p);
+    for (auto*& p : d_v4_q_)     free_dev(p);
+    for (auto*& p : d_v4_s_)     free_dev(p);
+
+    cfg_.kv_mode  = target;
+    qsa_kv_bytes_ = 0u;
+    for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+        if (!layers_[l].is_qsa) continue;
+        if (cfg_.kv_mode == KvCacheMode::K8V4) {
+            const size_t k_q_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 256u;
+            const size_t k_s_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 8u;
+            const size_t v_q_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 128u;
+            const size_t v_s_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 8u;
+            alloc_dev(d_k8_q_[l], k_q_n, "d_k8_q");
+            alloc_dev(d_k8_s_[l], k_s_n, "d_k8_s");
+            alloc_dev(d_v4_q_[l], v_q_n, "d_v4_q");
+            alloc_dev(d_v4_s_[l], v_s_n, "d_v4_s");
+            qsa_kv_bytes_ += k_q_n * sizeof(int8_t) + k_s_n * sizeof(half)
+                           + v_q_n * sizeof(uint8_t) + v_s_n * sizeof(half);
+        } else {
+            const size_t kv_n = static_cast<size_t>(cfg_.max_seq_len) * 2u * 256u;
+            alloc_dev(d_k_caches_[l], kv_n, "d_k_cache");
+            alloc_dev(d_v_caches_[l], kv_n, "d_v_cache");
+            qsa_kv_bytes_ += 2u * kv_n * sizeof(half);
+        }
+    }
+
+    reset_state();
+    const uint32_t hot_cnt = build_static_iq3s_hot_cache(hot_max_mib, hot_min_free_mib);
+    size_t vf = 0, vt = 0;
+    cudaMemGetInfo(&vf, &vt);
+    std::printf("[QSA KV] Switched live to %s | VRAM=%.1f MiB | HotCache=%u experts | VRAM free=%.2f GiB\n",
+                use_k8v4 ? "k8v4" : "fp16",
+                qsa_kv_vram_mib(),
+                hot_cnt,
+                static_cast<double>(vf) / (1024.0 * 1024.0 * 1024.0));
 }
 
 void Qwen4Model::reset_state() {

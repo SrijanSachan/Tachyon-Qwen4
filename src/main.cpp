@@ -3,6 +3,7 @@
 
 #include "cpu_pool.hpp"
 #include "dflash2_drafter.hpp"
+#include "http_server.hpp"
 #include "gpu_ops.hpp"
 #include "moe_dispatcher.hpp"
 #include "qwen4_model.hpp"
@@ -999,10 +1000,14 @@ int main(int argc, char** argv) {
 #endif
     try {
         bool        run_bench        = false;
+        bool        run_serve        = false;
+        bool        no_selftest      = false;
         bool        test_dflash2     = false;
         bool        use_dflash2      = false;
         bool        drafter_explicit = false;
-        qwen4::KvCacheMode kv_mode   = qwen4::KvCacheMode::K8V4;
+        std::string serve_host       = "127.0.0.1";
+        int         serve_port       = 8080;
+        qwen4::KvCacheMode kv_mode   = qwen4::KvCacheMode::FP16;
         uint32_t    max_seq_len      = 8192u;
         std::string dflash2_path     = R"(D:\QWEN 4\dflash2\dflash2_q8_0.bin)";
         std::filesystem::path shard1 =
@@ -1011,10 +1016,18 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--help" || arg == "-h") {
-                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
+                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--serve] [--host ADDR] [--port N] [--no-selftest] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
                 return 0;
             } else if (arg == "--bench") {
                 run_bench = true;
+            } else if (arg == "--serve") {
+                run_serve = true;
+            } else if (arg == "--no-selftest") {
+                no_selftest = true;
+            } else if (arg == "--host" && i + 1 < argc) {
+                serve_host = argv[++i];
+            } else if (arg == "--port" && i + 1 < argc) {
+                serve_port = std::clamp(std::atoi(argv[++i]), 1, 65535);
             } else if (arg == "--test-dflash2") {
                 test_dflash2 = true;
             } else if (arg == "--drafter" && i + 1 < argc) {
@@ -1102,7 +1115,7 @@ int main(int argc, char** argv) {
         }
 
         const uint32_t hot_budget_mib = use_dflash2 ? 1050u : 480u;
-        const uint32_t hot_min_free   = use_dflash2 ? 1140u : 940u;
+        const uint32_t hot_min_free   = use_dflash2 ? 1160u : 940u;
         const std::string hot_freq_path = "hot_freq_qwen4.bin";
         if (model.load_hot_freq_file(hot_freq_path)) {
             if (model.loaded_hot_freq_legacy_24()) {
@@ -1130,6 +1143,7 @@ int main(int argc, char** argv) {
                     model.drafter_available() ? "READY (Tier-1 VRAM)" : "unavailable",
                     vram_free / GiB, vram_total / GiB);
 
+        if (!no_selftest) {
         if (run_bench) {
             probe_hardware_roofline(loader, pool);
         }
@@ -1273,6 +1287,7 @@ int main(int argc, char** argv) {
             std::printf("[SelfTest] 2-Branch Tree Exactness       : %s (logit_err=%.2e next_err=%.2e dist_err=%.2e)\n",
                         tr_ok ? "PASS" : "FAIL", tr.logit_err, tr.next_err, tr.dist_err);
         }
+        } // !no_selftest
 
         if (model.drafter_available()) {
             model.set_hot_cache_enabled(false);
@@ -1538,6 +1553,28 @@ int main(int argc, char** argv) {
                         model.static_hot_expert_count(),
                         run_bench ? "" : " (fast-boot; pass --bench for full suite)");
 
+            if (run_serve) {
+                if (model.drafter_available()) {
+                    (void)model.calibrate_verify_cost();
+                }
+                qwen4::HttpServerConfig scfg{};
+                scfg.host           = serve_host;
+                scfg.port           = serve_port;
+                scfg.default_max_k  = best_k;
+                scfg.hot_budget_mib = hot_budget_mib;
+                scfg.hot_min_free   = use_dflash2 ? 1120u : 940u;
+                scfg.hot_freq_path  = hot_freq_path;
+                scfg.think_open_id  = think_open_id;
+                scfg.think_close_id = think_close_id;
+                scfg.im_end_id      = im_end_id;
+                scfg.nl2_ids        = nl2_ids;
+                scfg.stop_tokens    = stop_tokens;
+                scfg.use_dflash2    = use_dflash2;
+
+                qwen4::HttpServer server(model, tokenizer, std::move(scfg));
+                return server.run() ? 0 : 1;
+            }
+
             EffortLevel cur_effort             = EffortLevel::High;
             uint32_t    chat_pos               = 0u;
             uint32_t    chat_max_tok           = 2048u;
@@ -1559,7 +1596,17 @@ int main(int argc, char** argv) {
 
                 if (line.front() == '/') {
                     if (line == "/help") {
-                        std::printf("[Commands] /effort [off|low|high] | /maxtok <N> | /bandit | /tree | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                        std::printf("[Commands] /effort [off|low|high] | /kv [fp16|k8v4] | /maxtok <N> | /bandit | /tree | /turbo | /clear (/reset) | /stats | /savehot | exit | quit\n");
+                    } else if (line == "/kv") {
+                        std::printf("[QSA KV] Current format: %s (%.1f MiB | use /kv fp16 or /kv k8v4)\n",
+                                    model.is_k8v4_kv() ? "k8v4" : "fp16", model.qsa_kv_vram_mib());
+                    } else if (line == "/kv fp16" || line == "/kv k8v4") {
+                        const bool want_k8v4 = (line == "/kv k8v4");
+                        const uint32_t sw_min_free = use_dflash2 ? 1120u : 940u;
+                        model.set_kv_format(want_k8v4, hot_budget_mib, sw_min_free);
+                        chat_pos               = 0u;
+                        pending_turn_end_tok   = -1;
+                        pending_unclosed_think = false;
                     } else if (line == "/bandit") {
                         auto cur_sc = model.spec_config();
                         cur_sc.use_reflex_bandit = !cur_sc.use_reflex_bandit;
@@ -1602,8 +1649,9 @@ int main(int argc, char** argv) {
                         const auto ps = model.ple_cache_stats();
                         const uint64_t ple_tot = ps.hits + ps.misses;
                         const double ple_pct = ple_tot > 0u ? (100.0 * ps.hits / ple_tot) : 0.0;
-                        std::printf("[Stats] drafter=%s | VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | maxtok=%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | bandit=%s | turbo=%s | spin=%uus",
+                        std::printf("[Stats] drafter=%s | kv=%s(%.1fMiB) | VRAM free=%.2f/%.2f GiB | HotCache=%u exps | ctx=%u/%u | maxtok=%u | PLE(%s)=%.1f%% (%llu/%llu, cap=%zu) | effort=%s | bandit=%s | tree=%s | turbo=%s | spin=%uus",
                                     use_dflash2 ? "DFlash2" : "MTP",
+                                    model.is_k8v4_kv() ? "k8v4" : "fp16", model.qsa_kv_vram_mib(),
                                     vf / GiB, vt / GiB, model.static_hot_expert_count(),
                                     chat_pos, model.config().max_seq_len, chat_max_tok,
                                     ps.direct_io ? "direct" : "mmap", ple_pct,
@@ -1612,6 +1660,7 @@ int main(int argc, char** argv) {
                                     ps.capacity_rows,
                                     effort_name(cur_effort),
                                     model.spec_config().use_reflex_bandit ? "ON" : "OFF",
+                                    model.tree_spec_enabled() ? "ON" : "OFF",
                                     model.turbo_tail_skip() ? "ON" : "OFF",
                                     model.pool_spin_us());
                         if (model.spec_config().use_reflex_bandit) {

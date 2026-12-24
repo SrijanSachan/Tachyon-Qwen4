@@ -44,6 +44,27 @@ else()
     FetchContent_MakeAvailable(ggml)
 endif()
 
+include(FetchContent)
+set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    cpp_httplib
+    GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git
+    GIT_TAG        v0.18.3
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(cpp_httplib)
+
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+set(JSON_Install    OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG        v3.11.3
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(nlohmann_json)
+
 add_library(qwen4_core STATIC
     include/tier_loader.hpp
     include/ngram_prefetch.hpp
@@ -55,6 +76,8 @@ add_library(qwen4_core STATIC
     include/tokenizer.hpp
     include/dflash2_format.hpp
     include/dflash2_drafter.hpp
+    include/http_server.hpp
+    include/web_ui.hpp
     src/tier_loader.cpp
     src/cpu_pool.cpp
     src/moe_dispatcher.cpp
@@ -65,6 +88,7 @@ add_library(qwen4_core STATIC
     src/vram_expert_cache.cpp
     src/qwen4_model.cpp
     src/tokenizer.cpp
+    src/http_server.cpp
 )
 
 target_include_directories(qwen4_core
@@ -90,7 +114,10 @@ target_link_libraries(qwen4_core
     PUBLIC
         ggml
         CUDA::cudart
+        httplib::httplib
+        nlohmann_json::nlohmann_json
         kernel32
+        ws2_32
 )
 
 add_executable(qwen4_test

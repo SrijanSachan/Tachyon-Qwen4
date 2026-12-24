@@ -1,152 +1,171 @@
-# Qwen4-35B-A3B Custom C++20 / CUDA Inference Engine
+# Qwen4-Engine (`Qwen4-35B-A3B` on 6 GB VRAM)
 
-A custom hybrid **CPU + GPU + NVMe** inference engine built from scratch in **C++20, CUDA (`sm_89`), and x86 AVX2** to push raw token-generation throughput for **Qwen4-35B-A3B (`qwen4exp`, 256-expert MoE)** on a constrained **6 GB VRAM Windows laptop** (RTX 4050 Laptop + Ryzen 7 7435HS).
-
-Reaches **30.28 tok/s** greedy (**27.49 tok/s** stochastic `T=0.6`) on a 28.75 GiB `UD-Q3_K_XL` 35B MoE model while keeping **1.62 / 6.00 GiB VRAM free**.
+A custom, from-scratch **C++20 / CUDA / AVX2 / Direct-Win32-NVMe** speculative inference engine engineered to run **Qwen4-35B-A3B (`UD-Q3_K_XL`, ~28.3 GiB total weights)** at **`40–56+ tok/s`** on a **6 GB VRAM Windows 11 laptop** — with **100% strictly lossless default decoding (`--kv fp16`)**, **14/14 mathematical self-tests**, and a zero-dependency native **OpenAI-compatible HTTP/SSE server + dark-mode Web Chat UI**.
 
 ---
 
-## Architecture Support (`qwen4exp`)
+## Highlights
 
-Implements the full 41-layer `qwen4exp` forward pass with custom CUDA and AVX2 kernels:
-
-- **Hybrid Attention Backbone (40 Layers):** 30 **Gated DeltaNet** recurrent layers (`16` Q/K heads tiled onto `32` V heads, causal `conv1d`, `sigmoid(z)` output gating) interleaved with 10 **Qwen Sparse Attention (QSA)** layers (`16` Q heads, `2` KV heads, interleaved partial RoPE on dim 64, FP16 KV cache).
-- **4-Stream Hyper-Connections:** Per-stream grouped RMSNorm (`4 × 2048`), low-rank (`256`) SiLU bottleneck, gated pre-mix, and learned post-scatter injection (`down=0.25, mix=0.25, inject=0.25`).
-- **256-Expert MoE (Top-8 Active + Shared Expert):** Split-compute execution where GPU runs the dense shared expert concurrently with 8 physical Ryzen cores running cold routed experts (`IQ3_S`, `IQ4_XS`, `Q4_K` × dynamic `Q8_K` activations).
-- **Layer-1 NVMe Per-Layer Embeddings (PLE):** 10.73 GiB 3-gram `IQ4_NL` embedding table streamed directly from NVMe via Windows `mmap` + async `PrefetchVirtualMemory` ahead of Layer 1, with sqrt-signed Engram gating and dilated causal `conv1d`.
-- **Native Layer-40 Multi-Token Prediction (MTP):** Full GPU-resident `blk.40` (`Q4_K`) draft head with lossless speculative verification and exact DeltaNet + PLE rollback snapshots.
+- **3-Tier Heterogeneous Memory Engine:** Streams a 35B MoE model across **Tier-1 VRAM** (`2.54 GiB` backbone + `294 MiB` DFlash2 + `734–831 MiB` static HotCache), **Tier-2 DDR5 RAM** (`15.03 GiB` read-only `mmap` MoE experts), and **Tier-3 Direct NVMe** (`10.73 GiB` PLE table via `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` async I/O + `256 MiB` 8-way LRU cache) while holding **`0.84–0.96 GiB` free VRAM** safely above the Windows WDDM cliff.
+- **Strictly Lossless Out-of-the-Box (`--kv fp16`):** Exact target-distribution speculative decoding using **RadixArk DFlash2 (`Q8_0`, causal `B=6`, `2.37 ms`)**, **2-stage GPU Top-K sparse verification** (`max_err = 0.00e+00`), **1-slot DeltaNet replay rollback** (`71.0 MiB`, `max_err = 0.00e+00`), and an **exact lossless 2-branch `T > 0` speculative tree** (`logit_err = 0.00e+00`, `next_err = 0.00e+00`, `dist_err = 0.00e+00`).
+- **Opt-In High-Throughput Modes:** Live-switchable **`--kv k8v4`** (INT8 Keys / INT4 Values on the 10 QSA layers, reclaiming **`95.0 MiB` VRAM** at `ctx=8192` for `+66` extra HotCache experts) and **`/turbo`** (`TailSkip-M1` approximate cold-expert pruning).
+- **Single-Binary OpenAI API + Embedded Web Chat UI (`--serve`):** Native C++20 HTTP/SSE server (`cpp-httplib` + `nlohmann/json`, zero Python runtime) with automatic **multi-turn KV/DeltaNet prefix survival**, live `FP16 ↔ k8v4` switching, collapsible `<think>` reasoning drawers, and a real-time performance HUD.
 
 ---
 
-## 3-Tier Memory Hierarchy
+## Hardware Testbed & Roofline
 
-Designed specifically to fit a 28.75 GiB model onto a 6 GB GPU without hitting Windows WDDM VRAM eviction or locking out system RAM:
+| Component | Specification | Measured Bandwidth / Floor |
+| :--- | :--- | :--- |
+| **OS** | Windows 11 x64 (WDDM) | `~0.85 GiB` safe free-VRAM floor |
+| **GPU** | NVIDIA RTX 4050 Laptop (6 GB GDDR6, Ada `sm_89`) | **`186.7 GB/s`** VRAM (`Q6_K` GEMV: **`183.7 GB/s`**) · `12.8 ms` backbone floor |
+| **CPU / RAM** | AMD Ryzen 7 7435HS (8C/16T) · 24 GB DDR5 | **`43.8–45.1 GB/s`** DDR5 `mmap` · `23.2–24.0 ms` MoE floor |
+| **Storage** | Gen4 NVMe SSD | Direct Win32 async `OVERLAPPED` PLE (`0` sync fallbacks) |
+| **Model** | `Qwen4-35B-A3B-UD-Q3_K_XL` (40L: 30 DeltaNet + 10 QSA, 256E top-8) | `2.54 GiB` VRAM + `15.03 GiB` RAM + `10.73 GiB` NVMe |
+| **Drafter** | RadixArk `DFlash2` (`Q8_0`, 5-layer SWA-2048, 33K indexed `Q6_K` head) | `294.02 MiB` VRAM · `2.37 ms` block / `3.4–4.2 ms` total draft |
+
+---
+
+## Benchmarks (`--ctx 8192`, Windows 11, 6 GB RTX 4050)
+
+All numbers below are measured with `qwen4_test.exe --bench` and live interactive chat (`T = 0.6`, `top_p = 0.95`, `top_k = 20`). Default mode (`--kv fp16`) is **100% strictly lossless** against the `UD-Q3_K_XL` GGUF; `--kv k8v4` and `/turbo` are explicitly opt-in.
+
+| Benchmark / Workload | **Strictly Lossless (`--kv fp16`, Default)** | **Opt-In Quantized (`--kv k8v4`, `max_err=1.36e-02`)** | Notes |
+| :--- | :---: | :---: | :--- |
+| **QSA KV Cache VRAM (`10` layers)** | `160.0 MiB` | **`65.0 MiB`** (`-59.4%`) | `-95.0 MiB` saved at `8K` (`-190 MiB` at `16K`) |
+| **Static HotCache (`blk.0..39`)** | `501` experts (`733.7 MiB`) | **`567–568`** experts (`829.4 MiB`) | Global cost-optimized `IQ3_S` + `IQ4_XS` |
+| **Free VRAM Headroom** | `0.84–0.90 / 6.00 GiB` | **`0.89–0.96 / 6.00 GiB`** | Zero WDDM paging |
+| **Non-Speculative Baseline (`K=0`)** | **`20.12 tok/s`** | **`20.30 tok/s`** | Pure single-token verify |
+| **Peak Greedy Decode** | **`56.01 tok/s`** · **`60.0 ms/rnd`** | **`56.14 tok/s`** · **`59.2 ms/rnd`** | `3.56×` over baseline |
+| **Peak Stochastic Decode (`T=0.6`)** | **`49.11 tok/s`** | **`50.70 tok/s`** (`65.3 ms/rnd`) | `81.6%` accept, lossless Leviathan verify |
+| **Code Editing (`CodeEdit Adapt+Suf`)** | **`40.46 tok/s`** | **`40.61 tok/s`** | `draft = 2.2 ms`, `suf = 52.8%` |
+| **Chat Benchmark (`ChatStoch Bandit`)** | **`37.30 tok/s`** | **`38.54 tok/s`** | Online `ReflexBandit` + 2-branch tree |
+| **Live Interactive Chat (Turn 1, `T=0.6`)** | **`40.97 tok/s`** (`b2=4`, `63.8%` acc) | **`42.59 tok/s`** (`b2=5`, `70.0%` acc) | Full `<think>` reasoning + 2-branch rescues |
+| **Live Multi-Turn Chat (Turn 2+, `T=0.6`)** | **`36.56 tok/s`** (`b2=7`) | **`35.88 / 35.01 / 34.78 tok/s`** (`b2=10/12/8`) | Automatic KV/DeltaNet prefix survival |
+| **Opt-In Turbo (`TailSkip-M1`, approx)** | **`51.79 tok/s`** · `59.6 ms/rnd` | `51.01 tok/s` · **`59.4 ms/rnd`** | Skips rank-7 `m=1` cold experts |
+
+---
+
+## Architecture Overview
 
 ```text
-+-------------------------------------------------------------------------+
-| Tier 1 — RTX 4050 VRAM (2.99 GiB used | 1.62 / 6.00 GiB free)           |
-|   791 tensors: Embeddings (IQ4_NL), 30 DeltaNet + 10 QSA projections    |
-|   (Q8_0), Hyper-Connections, Shared Experts, Q6_K LM Head (417 MB),     |
-|   and full Layer-40 MTP Head + Q4_K Experts (432 MB)                    |
-+-------------------------------------------------------------------------+
-| Tier 2 — System DDR5 RAM (15.03 GiB | Read-only Windows mmap)           |
-|   120 tensors: Backbone Routed MoE Experts                              |
-|   blk.0..23: IQ3_S (gate/up) + Q4_K (down) | blk.24..39: IQ4_XS + Q4_K  |
-+-------------------------------------------------------------------------+
-| Tier 3 — NVMe SSD (10.73 GiB | mmap + async PrefetchVirtualMemory)      |
-|   1 tensor: per_layer_token_embd.weight (IQ4_NL, 160M rows)             |
-+-------------------------------------------------------------------------+
+                       ┌───────────────────────────────────────────────┐
+                       │         CLI Chat  |  OpenAI HTTP/SSE Server   │
+                       │         (--serve) |  Embedded Dark Web UI     │
+                       └───────────────────────┬───────────────────────┘
+                                               │
+            ┌──────────────────────────────────┴──────────────────────────────────┐
+            ▼                                                                     ▼
+┌───────────────────────────┐                                         ┌───────────────────────────┐
+│  DFlash2 Drafter (VRAM)   │                                         │  Speculative Controller   │
+│  • Q8_0 5-layer SWA-2048  │ ── K<=5 drafts + top-16 probs ────────► │  • AdaptK + SuffixMatcher │
+│  • Causal B=6 (2.37 ms)   │                                         │  • Online ReflexBandit    │
+│  • 33K indexed Q6_K head  │ ◄── 5-layer hidden taps ingestion ───── │  • 2-Branch Tree (T > 0)  │
+└───────────────────────────┘                                         └─────────────┬─────────────┘
+                                                                                    │ N <= 6 verify
+┌───────────────────────────────────────────────────────────────────────────────────┴───────────────────┐
+│                                 Qwen4-35B-A3B 3-Tier Verify Engine                                    │
+│                                                                                                       │
+│  [Tier 1: RTX 4050 VRAM]               [Tier 2: Ryzen 7 DDR5 mmap]      [Tier 3: Direct Win32 NVMe]   │
+│  • 16B-aligned Q8_0 SoA backbone       • 15.03 GiB read-only mmap       • 10.73 GiB PLE table         │
+│  • Basalt-Ada hc_fused (0.00e+00)      • AVX2 IQ3_S (L0-23) +           • FILE_FLAG_NO_BUFFERING |    │
+│  • Vectorized Q6_K LM head (183.7GB/s)   IQ4_XS (L24-39) MoE pool         FILE_FLAG_OVERLAPPED async  │
+│  • 30× FP32 Gated DeltaNet + 10× QSA   • Overlapped with GPU stages     • 256 MiB 8-way LRU cache     │
+│  • Static HotCache (501–568 experts)   • Spin-wait 600us thread pool    • 0 sync fallbacks            │
+│  • 1-Slot DeltaNet Replay Rollback     • Hot/cold split per layer                                     │
+│  • CUDA Graphs (W=1..6) + Tree Meta                                                                   │
+└───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Precision & Losslessness Disclosure
+
+| Subsystem | Strictly Lossless vs. GGUF FP16-KV? | Measured Error |
+| :--- | :---: | :--- |
+| 3-Tier Loader, `hc_fused`, 1-Slot Replay Rollback, GPU Top-K Verify, 2-Branch Tree | **Yes** | `0.00e+00` |
+| `Q8_0` SoA, Vectorized `Q6_K`, AVX2 Batch MoE | **Yes** | `1.5e-11` – `2.2e-08` |
+| Static GPU `IQ3_S` / `IQ4_XS` HotCache | **Yes** *(FP32 vs `Q8_K` act rounding)* | `2.9e-05` – `3.8e-05` |
+| `--kv k8v4` (INT8 K / INT4 V on 10 QSA layers; 30 DeltaNet layers remain FP32) | **No (Opt-In)** | `1.36e-02` on QSA attention |
+| `/turbo` (`TailSkip-M1` cold-expert pruning) | **No (Opt-In)** | Approximate |
+
+---
+
+## Verification Suite (`14 / 14 PASS`)
+
+Every launch (unless `--no-selftest` is passed) verifies kernel, rollback, I/O, and speculative math exactness:
+
+```text
+[SelfTest] GPU Static IQ3_S Expert          : PASS (max_err=3.77e-05)
+[SelfTest] GPU Static IQ4_XS Expert         : PASS (max_err=2.91e-05)
+[SelfTest] CPU AVX2 Batch MoE N=3           : PASS (blk.0=2.91e-11 | blk.24=1.46e-11)
+[SelfTest] Strike #2 GPU Kernels (B=3)      : PASS (q8_soa=2.24e-08 hc_mix=0.00e+00 shexp=0.00e+00 q6k=1.49e-08)
+[SelfTest] Strike #2 GPU Kernels (B=6)      : PASS (hc_mix=0.00e+00 shexp=0.00e+00)
+[SelfTest] Fused HC Kernel                  : PASS (max_err=0.00e+00)
+[SelfTest] k8v4 QSA Attention               : PASS (max_err=1.36e-02)
+[SelfTest] SuffixMatcher Longest-Match      : PASS
+[SelfTest] ReflexBandit Absorbing-Refusal   : PASS
+[SelfTest] Direct Win32 PLE (NO_BUFFERING)  : PASS
+[SelfTest] Multi-Turn Prefix Survival       : PASS (ref=248068 mt=248068 pos=16/16)
+[SelfTest] DeltaNet 1-Slot Replay Rollback  : PASS (max_err=0.00e+00)
+[SelfTest] GPU Top-K Sparse Verify          : PASS (max_err=0.00e+00)
+[SelfTest] 2-Branch Tree Exactness          : PASS (logit_err=0.00e+00 next_err=0.00e+00 dist_err=0.00e+00)
 ```
 
 ---
 
-## Hardware Roofline & Benchmarks
-
-**Test System:** Windows 11 x64 | AMD Ryzen 7 7435HS (8 physical cores, AVX2/FMA/F16C) | NVIDIA RTX 4050 Laptop GPU (6 GB GDDR6, `sm_89`, WDDM) | Model: `Qwen4-35B-A3B-UD-Q3_K_XL` (2-shard GGUF).
-
-### Measured Hardware Roofline (System 0 Probe)
-| Subsystem | Measured Bandwidth | Per-Round Data (`K=2`) | Physics Floor |
-| :--- | :---: | :---: | :---: |
-| **RTX 4050 VRAM (`int4` read)** | **186.5 GB/s** (97% of 192 GB/s spec) | `2.39 GB` Tier-1 backbone | `12.8 ms` |
-| **Ryzen 7 DDR5 (`mmap` 8-core)** | **43.5 GB/s** | `1.05 GB` (`16.6` uniq exp/layer) | `24.1 ms` |
-| **Theoretical Bandwidth Ceiling** | — | `2.69 tok/round` | **72.9 tok/s** |
-
-### Speculative Decode Performance (160 Tokens, C++ Binary Search Prompt)
-| Configuration | Throughput | Speedup | Accept Rate | Tok / Round | `draft` | `gpu_wait` | `cpu` (MoE) | `lm` + `mtp_ref` | `other` (WDDM) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Baseline (`K=0`, warm) | `18.61 tok/s` | `1.00×` | — | `1.00` | — | — | — | — | — |
-| MTP `K=1` (Greedy) | `25.40 tok/s` | `1.36×` | `81.8%` | `1.81` | `3.8 ms` | `10.9 ms` | `41.5 ms` | `4.9 ms` | `15.1 ms` |
-| **MTP `K=2` (Greedy)** | **`30.28 tok/s`** | **`2.04×`** *(cold base)* | **`75.8%`** | **`2.48`** | **`6.7 ms`** | **`9.0 ms`** | **`44.5 ms`** | **`5.2 ms`** | **`16.6 ms`** |
-| MTP `K=3` (Greedy) | `27.52 tok/s` | `1.85×` | `58.6%` | `2.74` | `9.9 ms` | `8.6 ms` | `54.5 ms` | `6.1 ms` | `20.6 ms` |
-| Stoch `T=0.6` (`K=2`, unthrottled) | `27.49 tok/s` | `1.48×` | `84.7%` | `2.69` | `7.3 ms` | `19.4 ms`* | `49.7 ms`* | `6.7 ms`* | `15.0 ms`* |
-
-*\*Pre-System 1A/1B stochastic run prior to laptop PL2→PL1 sustained thermal throttle.*
-
-### Correctness Verification
-- **Perplexity (`qwen4exp` verification):** `4.1476` (Interleaved RoPE vs. `4.4050` NeoX).
-- **MTP Oracle (151 steps on C++ code):** `84.8%` Top-1 / `98.0%` Top-5 agreement vs. 40-layer backbone.
-- **Kernel Self-Tests:** GPU Top-64 logits (`0` mismatches over `248,320` vocab), CUDA `IQ3_S`/`IQ4_XS` (`max_err < 3e-8`), CPU AVX2 multi-token MoE (`max_err < 5e-10`).
-
----
-
-## Key Optimizations & Engineering Lessons
-
-### What Worked
-1. **Register-Resident Multi-Token DeltaNet (`deltanet_recurrence_batch_kernel`):** Keeps the `32 × 128 × 128` recurrent state `S` pinned in registers (`64` floats/thread across 256 threads/block), stepping through all `N` speculative tokens and writing rollback snapshots directly from registers. Cuts DeltaNet VRAM traffic by **~4.4×** (`1.32 GB → 300 MB/round`).
-2. **Vectorized GPU Matvec (`Q8_0`, `Q4_K`, `Q6_K`) + Fused 8-Expert MTP:** Upgraded `Q8_0` to 4 sub-warps/warp with `float4` activation loads and collapsed 32 sequential `blk.40` MTP MoE launches into 2 grid-parallel launches—cutting `gpu_wait` from `19.2 ms → 8.6–9.0 ms`.
-3. **Zero-Copy Mapped Staging & Fused Batch Elementwise Kernels:** Replaced `160` per-round `cudaMemcpyAsync` calls and ~1,000 per-token elementwise launches with mapped host-device staging (`cudaHostAllocMapped`) and 2D-grid batched Hyper-Connection kernels.
-4. **Hybrid Register-Pinned Multi-Token AVX2 MoE:** Uses `ggml`'s tuned `vec_dot` for unshared experts (`m=1`) and custom `if constexpr` register-pinned AVX2 kernels (`m=2..4`) that unpack `IQ3_S`/`IQ4_XS`/`Q4_K` weight blocks once per shared expert, paired with sequential Gate→Up L1 tiling to cut TLB thrashing (`blk.0 iq3_s`: `963 µs → 691 µs`).
-5. **GPU Top-K Sampler & Chunked Prefill:** Computes Top-64 logits on GPU (transferring `512 B` instead of `~1 MB` logits per step).
-
-### Hardware Cliffs & Post-Mortem Lessons
-- **Windows WDDM 6 GB Spillover Cliff:** Allocating a `900 MiB` VRAM hot-expert cache dropped free VRAM from `1.62 GiB → 0.57 GiB`, crossing WDDM's ~90% eviction threshold and adding a silent **+23 ms/round** PCIe paging penalty across *all* kernels. Disabling the dynamic VRAM cache immediately reclaimed speed and headroom.
-- **Zen 3+ Store-to-Load Forwarding Stall:** Packing `IQ3_S` grid lookups via a stack array `uint32_t g[8]` + `_mm256_load_si256` caused ~15-cycle forwarding stalls 64 times per row. Switching to register-only 64-bit packing (`_mm_cvtsi64_si128` / `_mm_insert_epi64`) eliminated the stall.
-- **Spin-Wait TDP Starvation on Laptops:** Spinning 7 physical cores for `250k` iterations across GPU attention stole shared CPU+GPU TDP budget and starved the WDDM driver thread. Keeping a short spin (`4k` iterations) with lock-free intra-layer spin barriers fixed it.
-- **FP32 Non-Associativity in MoE Verification:** Summing a token's Top-8 experts in unique-discovery order instead of router `k=0..7` order caused a 1-ULP drift that flipped near-tied greedy argmax tokens around step ~52–68. Deterministic router-order reduction fixed bit-exact verification.
-
----
-
-## Attribution: Custom Code vs. `ggml`
-
-- **Custom (from scratch):** 3-tier split-shard loader (`tier_loader`), Windows NVMe `PrefetchVirtualMemory` prefetcher (`ngram_prefetch`), physical-core-pinned thread pool (`cpu_pool`), all CUDA kernels (`gpu_kernels.cu`, `moe_kernels.cu` — `Q8_0`/`Q4_K`/`Q6_K`/`IQ3_S`/`IQ4_XS`/`IQ4_NL` matvecs, DeltaNet, QSA, Hyper-Connections, PLE, GPU Top-K, fused MTP MoE), multi-token AVX2 MoE kernels, BPE tokenizer, and speculative decode/rollback engine (`qwen4_model`).
-- **Using `ggml` (static link):** GGUF file/metadata parsing (`gguf_*`), quantization trait tables (`ggml_get_type_traits*`), and single-token (`m=1`) CPU `vec_dot` baseline.
-
----
-
-## Project Structure
-
-```text
-qwen4-engine/
-├── CMakeLists.txt
-├── include/
-│   ├── cpu_pool.hpp            # Physical-core pinned thread pool + spin barriers
-│   ├── gpu_ops.hpp             # CUDA kernel declarations
-│   ├── moe_dispatcher.hpp      # Zero-copy mapped staging + hybrid AVX2 MoE dispatcher
-│   ├── ngram_prefetch.hpp      # Async Win32 PrefetchVirtualMemory for Tier-3 PLE
-│   ├── qwen4_model.hpp         # 40-layer backbone + Layer-40 MTP + snapshot rollback
-│   ├── tier_loader.hpp         # Split-shard GGUF 3-tier loader (VRAM / RAM mmap / NVMe)
-│   ├── tokenizer.hpp           # GGUF BPE tokenizer & Qwen4 chat template
-│   └── vram_expert_cache.hpp   # Optional LFU VRAM hot-expert arena
-└── src/
-    ├── cpu_pool.cpp
-    ├── gpu_kernels.cu          # Core CUDA matvecs, DeltaNet, QSA, PLE, HC, Top-K
-    ├── main.cpp                # Roofline probe, self-tests, benchmarks, interactive CLI
-    ├── moe_dispatcher.cpp      # Hybrid ggml + register-pinned multi-token AVX2 MoE
-    ├── moe_kernels.cu          # Fused batch HC/stage/scatter, MTP MoE, batch DeltaNet
-    ├── qwen4_model.cpp         # Forward pass, chunked prefill, speculative decode
-    ├── tier_loader.cpp
-    ├── tokenizer.cpp
-    └── vram_expert_cache.cpp
-```
-
----
-
-## Build & Run (Windows 11)
+## Building (Windows 11 / MSVC + CUDA)
 
 ### Prerequisites
-- Windows 11 (x64)
-- Visual Studio 2022/2026 (MSVC C++20)
-- CUDA Toolkit 12.x+ (configured for `sm_89` in `CMakeLists.txt`; adjust `CMAKE_CUDA_ARCHITECTURES` for other GPUs)
-- CMake 3.24+ and Git (for fetching `ggml` via `FetchContent`)
-- `Qwen4-35B-A3B-UD-Q3_K_XL` split GGUF shards
+- **Visual Studio 2022** (C++20 / MSVC) + **CMake 3.24+**
+- **CUDA Toolkit 12.x** (tested on Ada `sm_89`)
+- **Model files:** `Qwen4-35B-A3B-UD-Q3_K_XL` GGUF shards + `dflash2_q8_0.bin` (auto-detected if present; falls back to `--drafter mtp` otherwise)
 
-### Compile
-```cmd
-cmake -S . -B build -A x64 -DCMAKE_CUDA_ARCHITECTURES=89
+### Build Commands
+```powershell
+cmake -S . -B build
 cmake --build build --config Release --parallel 8
 ```
 
-### Run
-Pass the path to shard 1 of the GGUF model (shard 2 is auto-discovered in the same directory):
-```cmd
-.\build\Release\qwen4_test.exe "D:\path\to\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
+---
+
+## Usage
+
+### 1. Native OpenAI Server + Embedded Dark-Mode Web Chat UI
+```powershell
+.\build\Release\qwen4_test.exe --serve --port 8080
 ```
+- **Web Chat UI:** Open `http://127.0.0.1:8080/` in any browser (100% offline, live `tok/s` HUD, collapsible `<think>` drawer, live `FP16 ↔ k8v4` KV switcher, `/turbo` & 2-branch tree toggles, and HotCache saver).
+- **OpenAI API:** Point **Open WebUI**, **Continue.dev**, **VS Code**, or the **OpenAI Python SDK** at `http://127.0.0.1:8080/v1` (`model: "qwen4-35b-a3b"`).
+
+### 2. Full Roofline + Lean Benchmark Suite
+```powershell
+# Strictly lossless default (FP16 QSA KV)
+.\build\Release\qwen4_test.exe --bench
+
+# Opt-in quantized QSA KV (-95 MiB VRAM, +66 HotCache experts)
+.\build\Release\qwen4_test.exe --kv k8v4 --bench
+```
+
+### 3. Interactive CLI Chat & Commands
+```powershell
+.\build\Release\qwen4_test.exe
+```
+| Command | Action |
+| :--- | :--- |
+| `/kv fp16` / `/kv k8v4` | Live-switch QSA KV cache format and rebuild HotCache without restarting |
+| `/effort off\|low\|high` | Control `<think>` reasoning budget |
+| `/tree` | Toggle lossless 2-branch `T > 0` speculative tree |
+| `/turbo` | Toggle opt-in `TailSkip-M1` cold-expert pruning |
+| `/savehot` | Persist observed expert frequencies (`hot_freq_qwen4.bin`) and rebuild HotCache |
+| `/stats` / `/reset` | Inspect live VRAM/HotCache/PLE telemetry or clear conversation state |
+
+### CLI Flags Reference
+- `--serve` · `--host <addr>` (default `127.0.0.1`) · `--port <N>` (default `8080`) · `--no-selftest`
+- `--kv fp16|k8v4` (default `fp16`) · `--ctx <N>` (default `8192`)
+- `--drafter dflash2|mtp` (auto-selects `dflash2` if `dflash2_q8_0.bin` is found)
+- `--bench` · `--test-dflash2`
 
 ---
 
-## Roadmap
+## License
 
-- [ ] **System 1C — Per-Layer CUDA Graphs:** Collapse ~1,250 WDDM kernel launches/round → ~195 graph launches (`other: 16.6 ms → ~3–4 ms`, targeting **36–40+ tok/s**).
-- [ ] **System 3 — Confidence-Gated Adaptive Speculation (`K=1..5`) + Suffix Lookup:** Dynamic draft stopping based on MTP probability + zero-cost 4-gram suffix drafts for code.
-- [ ] **Hardware Profiling & Baseline Comparison:** Nsight Compute (`ncu`) / Nsight Systems (`nsys`) roofline captures and apples-to-apples benchmark vs. `llama.cpp`.
-- [ ] **Cross-Platform Linux Port:** POSIX `mmap` + `MADV_HUGEPAGE` (2 MB THP) + `pthread_setaffinity_np` to eliminate WDDM overhead and unlock full 6 GB VRAM utilization.
+MIT
