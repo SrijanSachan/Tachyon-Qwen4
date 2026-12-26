@@ -58,7 +58,8 @@ public:
 
     // Attempts to propose up to max_k draft tokens following history_.back().
     // Returns the number of tokens written to out_drafts (0 on miss or low confidence).
-    [[nodiscard]] uint32_t propose(int32_t* out_drafts, uint32_t max_k) const noexcept {
+    [[nodiscard]] uint32_t propose(int32_t* out_drafts, uint32_t max_k,
+                                   uint32_t min_match = 3u) const noexcept {
         const size_t n = history_.size();
         if (max_k == 0u || n < 4u) {
             return 0u;
@@ -109,7 +110,7 @@ public:
             }
         }
 
-        if (best_match_len == 0u) {
+        if (best_match_len == 0u || best_match_len < min_match) {
             return 0u;
         }
 
@@ -134,6 +135,15 @@ public:
     static bool self_test() {
         SuffixMatcher sm;
         int32_t out[3]{};
+
+        // A short repeated fragment should defer to the learned block drafter
+        // when a stronger suffix match is required.
+        const int32_t repeat[] = {1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8};
+        sm.ingest_batch(repeat, 16);
+        if (sm.propose(out, 3u, 8u) != 0u) return false;
+        sm.ingest(8);
+        if (sm.propose(out, 3u, 8u) != 3u || out[0] != 9) return false;
+        sm.reset();
 
         // 1. Conflicting 3-gram continuation -> gated to 0
         const int32_t s1[] = {1, 2, 3, 10, 99, 1, 2, 3, 20, 1, 2, 3};

@@ -567,6 +567,8 @@ void gpu_hc_up_gated_mix_presilu_batch(
     Q8_1SoA      d_branch_in_q8_out = {} // optional SoA Q8_1 emission (16B-aligned qs + float d)
 );
 
+void gpu_quantize_q8_1_batch(const float* input, Q8_1SoA output, uint32_t hidden, uint32_t n, cudaStream_t stream);
+
 void gpu_matvec_q8_0_soa_dp4a_batch(
     const void*  d_weight_soa,
     Q8_1SoA      d_x_q8,
@@ -576,7 +578,8 @@ void gpu_matvec_q8_0_soa_dp4a_batch(
     uint32_t     batch_n,
     float        scale,
     bool         accumulate,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint32_t     warps = 4
 );
 
 // Strike E4.1: Vectorized uint16_t + float2 32-lane warp-per-row indexed Q6_K matvec (B=1..6)

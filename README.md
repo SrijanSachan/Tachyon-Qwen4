@@ -1,16 +1,97 @@
 # Qwen4-Engine (`Qwen4-35B-A3B` on 6 GB VRAM)
 
-A custom, from-scratch **C++20 / CUDA / AVX2 / Direct-Win32-NVMe** speculative inference engine engineered to run **Qwen4-35B-A3B (`UD-Q3_K_XL`, \~28.3 GiB total weights)** at **`41–55+ tok/s`** on a **6 GB VRAM Windows 11 laptop** — **`2.3×–4.2×` faster than `llama.cpp`** on the exact same hardware and GGUF files, verified by **15/15 startup self-tests**, and shipped with a zero-Python **OpenAI-compatible HTTP/SSE server + embedded dark-mode Web Chat UI**.
+Qwen4-Engine runs **Qwen4-35B-A3B** (`UD-Q3_K_XL`, approximately 28.3 GiB of weights) on a Windows 11 laptop with **6 GB of VRAM**. It combines C++20, CUDA, AVX2 and direct NVMe reads in one executable with an OpenAI-compatible HTTP/SSE server and embedded chat UI.
+
+**Static expert caching remains the default.** On the RTX 4050 Laptop, [Phase 5](#phase-5-vs-phase-4) improved combined greedy decode by 7.7% over Phase 4 adaptive caching. Static caching remained competitive on the math prompt.
 
 ## Highlights
 
-* **3-Tier Heterogeneous Memory Engine:** Streams a 35B MoE model across **Tier-1 VRAM** (`2.54 GiB` backbone + `294 MiB` DFlash2 + `728–829 MiB` static HotCache), **Tier-2 DDR5 RAM** (`15.03 GiB` read-only `mmap` MoE experts, with opt-in `--large-pages` 2 MiB `MEM_LARGE_PAGES`), and **Tier-3 Direct NVMe** (`10.73 GiB` PLE table via `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` async I/O + `256 MiB` 8-way LRU cache) while holding **`0.84–0.96 GiB` free VRAM** safely above the Windows WDDM cliff.
+* **Three-tier memory.** VRAM holds the 2.54 GiB backbone, 294 MiB DFlash2 drafter and a budgeted expert cache. Static placement is the default. Adaptive placement uses up to 512 MiB. The engine memory-maps 15.03 GiB of MoE experts in DDR5 and streams the 10.73 GiB PLE table from NVMe through a 256 MiB LRU cache.
 
 * **Exact Speculative Verification (`15/15 PASS`):** Uses **RadixArk DFlash2 (`Q8_0`, causal `B=6`, `~2.4 ms`)**, **2-stage GPU Top-K sparse verification** (`max_err = 0.00e+00`), **1-slot DeltaNet replay rollback** (`71.0 MiB`, `max_err = 0.00e+00`), **online `ReflexBandit` + `c_W`-calibrated drafting**, and an **exact 2-branch `T > 0` speculative tree** (`b1 = 0.00e+00`, `b2 = 0.00e+00`, `dist = 0.00e+00`).
 
-* **Ada `sm_89` Kernel & Scheduling Tuning:** 16B-aligned `Q8_0` SoA with inline `Q8_1` `__dp4a` (**`203–219 GB/s`** at `N=4`, `-44%` latency at `N=6`), Basalt-Ada style `hc_fused` (`0.00e+00` error), vectorized `Q6_K` LM head (`179–184 GB/s`), deterministic `rowtiled` AVX2 MoE, and phase-aware worker spin (`2000 µs` in-loop + idle parking between rounds).
+* **Ada `sm_89` Kernel & Scheduling Tuning:** 16B-aligned `Q8_0` SoA with inline `Q8_1` `__dp4a` (**`203–219 GB/s`** at `N=4`, `-44%` latency at `N=6`), Basalt-Ada style `hc_fused` (`0.00e+00` error), vectorized `Q6_K` LM head (`179–184 GB/s`), deterministic `rowtiled` AVX2 MoE, and configurable worker spin (600 microseconds by default) with idle parking between rounds.
 
 * **Single-Binary OpenAI API + Embedded Web Chat UI (`--serve`):** Native C++20 HTTP/SSE server (`cpp-httplib` + `nlohmann/json`) with automatic **multi-turn KV/DeltaNet prefix survival**, live **`FP16 ↔ k8v4`** KV switching, live **`8K–128K` Context Window slider** with automatic 6 GB VRAM protection, strict prompt-length validation, loopback-only CORS by default, collapsible `<think>` drawers, and a real-time `tok/s` HUD.
+
+## Adaptive GPU expert cache
+
+Static placement remains the default. Add `--adaptive-cache` to chat or `--serve` with a populated `hot_freq_qwen4.bin` in the working directory. Use `/savehot` after a representative chat session to save a profile.
+
+~~~powershell
+.\build\Release\qwen4_test.exe --ctx 8192 --hot-cap-mib 512 --adaptive-cache
+~~~
+
+The engine replaces lower-ranked experts in existing GPU slots after 32, 64, 96 and 128 committed tokens, then every 128 tokens. It keeps at least 80% of each format resident and ignores rejected drafts. The benchmark used 350 slots, of which 56 IQ3_S and 13 IQ4_XS slots could change. Updates require no additional GPU buffers.
+
+### Phase 5 vs. Phase 4
+
+Phase 5 spaces cache updates farther apart after the first 128 tokens. With adaptive caching and greedy DFlash2 decoding, adaptive K enabled and ReflexBandit off, the engine requires an eight-token history match before copying a suffix. Otherwise it scores all available draft lengths using estimated prefix acceptance and measured verification cost. Stochastic sampling and ReflexBandit keep their previous draft selectors. The new update schedule applies to all adaptive sessions.
+
+We ran both adaptive policies in a single Release process on the RTX 4050 Laptop with the [same four prompts](tools/cache-prompts.txt), alternating which phase ran first. Each had one excluded warm-up and three measured 320-token trials per prompt. Both used 8K FP16 KV, tuned DP4A, DFlash2, row-tiled MoE, 600 microseconds of spin, seed 42 and the same 350 GPU slots (511.7 MiB). These are fresh medians, so the Phase 4 numbers differ from earlier sessions.
+
+| Prompt | Phase 4 tok/s | Phase 5 tok/s | Change | Phase 4 acceptance | Phase 5 acceptance |
+|---|---:|---:|---:|---:|---:|
+| C++ queue | 41.66 | 49.61 | +19.1% | 54.2% | 67.8% |
+| Bicycle logistics | 32.04 | 34.94 | +9.1% | 37.7% | 45.8% |
+| Short fiction | 31.70 | 32.36 | +2.1% | 35.9% | 38.2% |
+| Incident review | 41.94 | 43.45 | +3.6% | 65.0% | 71.7% |
+
+Across the four median trials, **combined decode rose from 36.16 to 38.95 tok/s (+7.7%)**, calculated as 1,276 decoded tokens divided by summed decode time. Including prefill, total time fell from 48.30 to 46.01 seconds. Incident review time to first token increased from 6.14 to 6.43 seconds, leaving end-to-end time nearly flat (13.74 to 13.77 seconds).
+
+Cache replacements fell from 1,058 to 506, uploads from 1,547.0 to 739.8 MiB and update time from 289 to 136 ms. The cache hit rate decreased on each prompt, but the engine emitted more tokens per round. Minimum sampled CUDA free memory was 956 MiB for Phase 4 and 959 MiB for Phase 5, above the 880 MiB guard. Samples can miss brief dips.
+
+Each of the eight comparisons matched its own one-row verifier for 320 tokens. The two phases generated different sequences on all four prompts, first differing at zero-based indices 115, 56, 66 and 21 in table order. The timing changes include those differences. These prompts were used during tuning and do not establish performance on unseen prompts or stochastic chat.
+
+A separate math comparison measured 36.32 tok/s static and 35.25 tok/s Phase 5 adaptive (-2.9%). Both passed serial verification. Minimum sampled CUDA headroom in that check was 903 MiB. The extended parity suite passed all 12 fixed-width checks, three 160-token serial comparisons (tuned, FP32 and CPU-only experts), and a 258-token prefill against a 31+227 split.
+
+### Phase 4 longer prompt results
+
+We compared both policies in the same Release build on the RTX 4050 Laptop with 350 GPU experts (511.7 MiB), 8K FP16 KV, DFlash2 and tuned DP4A. Each [prompt](tools/cache-prompts.txt) had one excluded warm-up and three timed greedy runs per policy. All reached 320 generated tokens. The table shows median decode rates and time to first token (TTFT) from those same trials.
+
+| Prompt | Input tokens | Static tok/s | Adaptive tok/s | Change | Static TTFT | Adaptive TTFT |
+|---|---:|---:|---:|---:|---:|---:|
+| C++ queue | 156 | 40.70 | 42.97 | +5.6% | 2.12 s | 2.06 s |
+| Bicycle logistics | 194 | 36.77 | 31.84 | -13.4% | 2.60 s | 2.83 s |
+| Short fiction | 152 | 33.45 | 33.00 | -1.3% | 1.92 s | 1.99 s |
+| Incident review | 414 | 39.28 | 43.34 | +10.3% | 5.77 s | 5.66 s |
+
+Across the four median trials, 1,276 decoded tokens divided by total decode time gave **37.34 tok/s static and 37.02 tok/s adaptive** (-0.9%). Including prefill, total time rose from 46.58 to 47.00 seconds. Adaptive placement increased cache hits on committed routes and reduced CPU MoE time per round on every prompt. Draft acceptance varied. On logistics it fell from 48.0% to 41.5%, and all three adaptive trials were slower than every static trial.
+
+All eight runs matched their respective serial controls for 320 tokens. The policies generated different sequences on every prompt, first diverging at zero-based indices 30, 56, 59 and 21 in table order. These measurements include changes in generated text and draft acceptance. Minimum sampled CUDA free memory was 938 MiB, above the 880 MiB guard. Sampling cannot exclude shorter dips.
+
+Keep adaptive caching opt-in. This small greedy sample shows no consistent advantage and does not cover stochastic or multi-turn chat. See [benchmark commands](#2-reproducible-benchmarks-and-greedy-parity) to compare policies on your own prompts.
+
+### Phase 3 vs. Phase 4
+
+We reran the Phase 3 Release binary and compared it with Phase 4 on the same binary-search prompt and saved expert profile. Each configuration had one excluded warm-up and five greedy trials capped at 80 tokens. Both used 8K FP16 KV, DFlash2, DP4A for both projection groups, row-tiled AVX2 MoE, 600 microseconds of spin and seed 42. Decode timing excludes the first token.
+
+| Metric | Phase 3 static | Phase 4 adaptive | Change |
+|---|---:|---:|---:|
+| Median decode throughput | 52.55 tok/s | **56.91 tok/s** | **+8.3%** |
+| p95 of run-average time per token | 19.22 ms | 17.92 ms | -6.8% |
+| CPU MoE time per round | 45.3 ms | 40.4 ms | -10.8% |
+| Total time per round | 75.1 ms | 69.4 ms | -7.6% |
+| Draft acceptance | 67.4% | 73.2% | +5.8 percentage points |
+| Time to first token | 192.4 ms | 202.5 ms | +5.2% |
+| Single-row verifier throughput | 31.77 tok/s | 31.32 tok/s | -1.4% |
+
+The median adaptive trial spent 10.74 ms replacing 40 experts and uploaded 58.5 MiB. On the same committed routes including prefill, the adaptive cache served 24.07% of requests. The original placement would have served 22.74%. Drafts stop at update boundaries, reducing average draft length from 4.75 to 4.10. Both runs emitted 3.95 tokens per round. The speedup includes these scheduling and acceptance changes and covers one short prompt.
+
+**Verification.** Speculative decoding matched the single-row verifier for all 160 tokens in each configuration tested (tuned DP4A, FP32 and FP32 with CPU-only experts). All 12 fixed-width checks passed. A 70-token prefill and a 31+39 split produced the same next token and route hit counts after 40 replacements. CPU and GPU expert arithmetic differs, so changing placement can change generated text.
+
+**VRAM and WDDM.** Minimum sampled CUDA free memory was 925 MiB for Phase 3 and 1,000 MiB for Phase 4 in the matched benchmark. The lowest reading across Phase 4 benchmarking, parity and smoke tests was 914 MiB, above the 880 MiB benchmark guard. Shorter dips between samples are possible. See [benchmark commands](#2-reproducible-benchmarks-and-greedy-parity) to repeat the comparison.
+
+### Earlier optimization results
+
+Phase 1 introduced repeated wall-clock trials and a single-row verifier to diagnose `exact=DIFF`. Subsequent comparisons reran the baseline each time, so results across rows can differ.
+
+| Change | Baseline | Optimized | Median greedy throughput gain |
+|---|---:|---:|---:|
+| Phase 2, per-batch DP4A autotuning vs. FP32 | 39.77 tok/s | 49.48 tok/s | +24.4% |
+| Phase 3, AVX2 IQ3_S gate and up projections vs. Phase 2 | 48.80 tok/s | 53.53 tok/s | +9.7% |
+
+The following historical chat and full-suite measurements predate the repeated wall-clock benchmark and use different workloads and cache sizes.
 
 ## Head-to-Head vs. `llama.cpp` (Same Laptop, Same `UD-Q3_K_XL` GGUF)
 
@@ -71,7 +152,7 @@ Because **30 of Qwen4's 40 layers are Gated DeltaNet** (`O(1)` fixed state) and 
 | 3-Tier Loader, `hc_fused`, 1-Slot Replay Rollback, GPU Top-K Verify, 2-Branch Tree | **Yes** | `0.00e+00` | 
 | `Q8_0` SoA FP32 (`--no-dp4a`), Vectorized `Q6_K`, Deterministic `rowtiled` AVX2 MoE | **Yes** | `1.5e-11` – `2.6e-08` | 
 | Static GPU `IQ3_S` / `IQ4_XS` HotCache | **Yes** *(FP32 vs `Q8_K` act rounding)* | `2.9e-05` – `3.1e-05` | 
-| `Q8_0` SoA `__dp4a` (inline `Q8_1` activations, default ON; disable via `--no-dp4a`) | **Near-Lossless** (`int8` activations) | `rel = 3.24e-03` | 
+| `Q8_0` SoA `__dp4a` (`Q8_1` activations, autotuned at startup; disable via `--no-dp4a`) | **Near-Lossless** (`int8` activations) | `rel = 3.24e-03` |
 | `--kv k8v4` (INT8 K / INT4 V on 10 QSA layers; 30 DeltaNet layers stay FP32) | **No (Opt-In)** | `1.36e-02` on QSA attention | 
 | `/turbo` (`TailSkip-M1` cold-expert pruning) | **No (Opt-In)** | Approximate | 
 
@@ -131,7 +212,100 @@ cmake --build build --config Release --parallel 8
 
 * **OpenAI API:** Point **Open WebUI**, **Continue.dev**, **VS Code**, or the **OpenAI Python SDK** at `http://127.0.0.1:8080/v1` (`model: "qwen4-35b-a3b"`). CORS is restricted to loopback origins by default; pass `--cors-origin <url>` for external hosts.
 
-### 2. Full Roofline + Lean Benchmark Suite
+### 2. Reproducible benchmarks and greedy parity
+
+Run these from the repository root to reuse the same local expert profile. Keep power mode, background load, context, KV format, scheduler and expert profile fixed. Record the printed HotCache size and DP4A status. Check that both runs report the same expert count.
+
+**Core benchmark**
+
+~~~powershell
+.\build\Release\qwen4_test.exe --bench-core --ctx 8192 --drafter dflash2 --kv fp16 --no-dp4a --moe-sched row --spin-us 600 --bench-seed 42 --bench-runs 5 --bench-tokens 160
+~~~
+
+Each configuration gets one excluded full-length warm-up, then five timed runs by default. The run count must be odd from 1 through 31. The token cap is 2 through 160 including the first prediction, or up to 1024 with `--bench-cache` or `--bench-phase5`. Shorter workloads keep their own smaller limits. The sampling RNG restarts at the same seed for each trial. Different policies can consume different random draws and timing-dependent controllers can select different widths.
+
+The output gives all measured wall-clock decode rates, their median and the nearest-rank p95 of **run-average milliseconds per decoded token**. With five runs p95 is the slowest trial. The detailed counters, engine rate and time to first token (TTFT) come from the median-throughput trial. TTFT includes tokenization, reset and prefill. Decode excludes the first prediction and includes final GPU synchronization. Startup timing includes enabled self-tests. Warm-ups do not flush OS or device caches. Treat these as warm measurements.
+
+**Adaptive GPU expert cache (opt-in)**
+
+Use `--adaptive-cache` with a populated `hot_freq_qwen4.bin` in the working directory. This works with the batched prefill and speculative verifier used by chat and the server. The default is the static Phase 3 cache. For a matched comparison run the same executable with and without the adaptive flag.
+
+~~~powershell
+$cacheArgs = @('--ctx', '8192', '--drafter', 'dflash2', '--kv', 'fp16', '--moe-sched', 'row', '--hot-cap-mib', '512', '--spin-us', '600', '--bench-seed', '42', '--bench-runs', '5')
+.\build\Release\qwen4_test.exe @cacheArgs --bench-core --bench-tokens 80
+.\build\Release\qwen4_test.exe @cacheArgs --bench-core --bench-tokens 80 --adaptive-cache
+.\build\Release\qwen4_test.exe @cacheArgs --bench-parity --bench-tokens 160 --adaptive-cache
+~~~
+
+Adaptive mode caps expert weights at 512 MiB or the smaller requested or available budget. The top 80% or more of each format's initial slots stay resident. The remaining slots can be overwritten in place, preserving CUDA Graph addresses. The CPU tracks committed routes, including prefill and the accepted branch of a speculative tree. It halves scores at every update. A candidate must beat a resident by at least three hits. Uploads per update are limited to 24 MiB for IQ3_S and 8 MiB for IQ4_XS. A new conversation restores the original placement. Continued turns retain their history. Model reset time includes restoring modified slots.
+
+Drafts stop at cache boundaries so the serial control and speculative verifier use the same expert placement at each position. The parity suite also compares one 258-token prefill with a 31+227 split. The adaptive hit counter includes committed inputs only and scores the original map on those same routes. The older per-layer hit counters include speculative rows. Placement can change the generated text because CPU and GPU experts use different arithmetic.
+
+**Compare Phase 4 and Phase 5 on longer prompts**
+
+~~~powershell
+.\build\Release\qwen4_test.exe --bench-phase5 tools/cache-prompts.txt --ctx 8192 --drafter dflash2 --kv fp16 --moe-sched row --hot-cap-mib 512 --spin-us 600 --bench-seed 42 --bench-runs 3 --bench-tokens 320
+~~~
+
+This runs the original 32-token adaptive schedule and draft selector alongside the current adaptive implementation. Both use the same input file, calibration, cache budget and verification procedure as the static comparison below. Omit `--adaptive-cache` when using either comparison command.
+
+**Compare static and current adaptive placement**
+
+~~~powershell
+.\build\Release\qwen4_test.exe --bench-cache tools/cache-prompts.txt --ctx 8192 --drafter dflash2 --kv fp16 --moe-sched row --hot-cap-mib 512 --spin-us 600 --bench-seed 42 --bench-runs 3 --bench-tokens 320
+~~~
+
+The [prompt file](tools/cache-prompts.txt) contains one prompt per line. Use a populated expert profile. This command runs both policies in one process with the same DP4A calibration and a shared expert budget capped at 512 MiB. It alternates which policy runs first across prompts. Omit `--adaptive-cache` for this comparison.
+
+Each policy gets a warm-up, repeated greedy trials and one untimed serial parity check per prompt. A greedy repeat mismatch fails the run. A verifier mismatch returns exit code 2. The separate `static vs adaptive` comparison reports where the two policies first generate different tokens. Per-prompt input lengths include the chat template. The decode token count excludes the first prediction.
+
+**AVX2 IQ3_S gate and up projections**
+
+The CPU decoder stores codebook entries i and i+256 together, using the two nibbles of each byte. Eight AVX2 lanes select their nibbles using the block's high bits. The decoder also looks up the two odd scale factors for each packed scale byte. The single-token path finishes one row at a time and shares the same decoder with the multi-token path. These changes leave the memory-mapped weights, GPU cache and floating-point accumulation order unchanged.
+
+With startup tests enabled, the core and full benchmarks exercise actual layer 0 experts shared by one through six tokens in one batch. The test compares the row-tiled results with the direct CPU path on different signed inputs and fails for relative L2 error at or above 0.0001. The CPU P1 counter covers gate, up, SwiGLU and activation quantization across both IQ3_S and IQ4_XS layers. Use the L0-23 counter to check the total CPU cost of the IQ3_S layers.
+
+**DP4A autotuning**
+
+With startup tests enabled, the engine times Gated DeltaNet QKV and QSA Q/K/V projections separately at widths 1?6. Each width tests 2, 4 and 8 warps per block against FP32, including activation quantization. The table uses the median of five trials per candidate and favors 4 warps within 1%. The router retains FP32 activations. Calibration reuses projection scratch buffers and CUDA Graphs capture the selected launches.
+
+Each projection group uses one activation precision across all widths so a draft's length cannot change the target arithmetic. DP4A requires matching outputs across launch variants and the common first row across widths, relative L2 error below 1%, and a summed median time at least 2% below FP32. The launch size can vary by width. Selection is local to this process. Both `--no-dp4a` and `--no-selftest` leave inference on FP32 activations. The former still reports calibration recommendations.
+
+To compare modes with the same expert budget on the 6 GiB laptop, run the following commands separately. Verify that both report the same expert count. The cap can only reduce the allocation allowed by the existing VRAM reserve. Benchmark checks stop below 880 MiB of free CUDA memory at sample boundaries. Use a lower cap if other applications are using the GPU.
+
+~~~powershell
+$common = @('--ctx', '8192', '--drafter', 'dflash2', '--kv', 'fp16', '--moe-sched', 'row', '--hot-cap-mib', '512', '--spin-us', '600', '--bench-seed', '42', '--bench-runs', '5')
+.\build\Release\qwen4_test.exe @common --bench-core --bench-tokens 80 --no-dp4a
+.\build\Release\qwen4_test.exe @common --bench-core --bench-tokens 80
+.\build\Release\qwen4_test.exe @common --bench-parity --bench-tokens 160
+~~~
+
+The `[Fixed]` rows time target verification on identical chat-prompt prefix IDs with a reset state, including snapshots and the LM head. Each width gets a warm-up and the requested number of trials. The test compares each row's greedy prediction to serial evaluation under the same precision. A mismatch fails parity. The separate tuned-versus-FP32 comparison is informational because int8 activations can change the generated text, routing, and draft acceptance.
+
+**Parity diagnosis**
+
+~~~powershell
+.\build\Release\qwen4_test.exe --bench-parity --ctx 8192 --drafter dflash2 --kv fp16 --no-dp4a --moe-sched row
+~~~
+
+Both short modes exit after their checks. The parity command runs one greedy comparison per configuration and additionally disables DP4A and then static GPU experts when applicable. It prints the first differing index (zero-based), token IDs and lengths. For a shared nonempty prefix with differing legacy and verifier predictions, it replays both histories and final steps, reports the competing logits and compares the MoE inputs and selected expert sets.
+
+* Legacy K=0 uses the original single-token prefill and decode path. Its comparison stays visible because CPU expert arithmetic and GPU expert placement can change greedy predictions.
+* Verifier K=0 uses the same batched prefill as speculation, then evaluates one target row at a time without drafting or rollback. A greedy mismatch against this control exits with code 2. This checks the tested token sequence, without asserting equality of every logit or of stochastic distributions.
+
+On the original binary-search prompt with FP16 KV, DP4A off and 497 cached experts, the first legacy difference occurred at index 63 (79133 versus 4937). Replaying the same legacy history showed an MoE input difference of 1.79e-7 at layer 1 and a different expert set at layer 14. In a temporary 70-token diagnostic, using the row-tiled CPU expert routine for both paths moved the difference to index 68 with the cache enabled and eliminated it for those 70 tokens with the cache disabled. The original CPU path remains available as the independent legacy control. These results are specific to the tested model and routing profile.
+
+For optional hardware telemetry, run this in another PowerShell window during the benchmark.
+
+~~~powershell
+.\tools\monitor_bench.ps1 -Samples 300 | Export-Csv .\build\telemetry.csv -NoTypeInformation
+~~~
+
+The script samples GPU clocks, temperature, power and free memory roughly once a second. Windows page reads are system-wide reads to resolve hard faults. This column stays blank if the counter is unavailable.
+
+**Full suite**
+
+The full suite repeats each workload, then continues into chat as before. Use a single measured run for a quick smoke test only.
 
 ```
 # Default (FP16 QSA KV)
@@ -167,7 +341,11 @@ cmake --build build --config Release --parallel 8
 
 * `--kv fp16|k8v4` (default `fp16`) · `--ctx <N>` (default `8192`, up to `131072`) · `--no-dp4a`
 
-* `--drafter dflash2|mtp` · `--spin-us <N>` (default `600`, auto-tunes `2000` in `--bench`) · `--moe-sched row|l1|auto`
+* `--drafter dflash2|mtp` · `--spin-us <N>` (default `600`, the full benchmark compares 0, 600 and 2000 unless explicitly overridden for subsequent chat) · `--moe-sched row|l1|auto`
+
+* `--adaptive-cache` (opt-in, 512 MiB maximum) and `--hot-cap-mib <N>` (limit GPU expert weights in either mode)
+
+* `--bench-core`, `--bench-parity`, `--bench-cache FILE`, `--bench-phase5 FILE`, `--bench-runs <N>`, `--bench-tokens <N>`, `--bench-seed <N>`
 
 * `--large-pages` · `--large-pages-gib <F>` (default `9.5`) · `--bench`
 

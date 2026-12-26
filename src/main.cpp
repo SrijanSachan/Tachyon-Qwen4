@@ -20,12 +20,15 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <stdexcept>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -34,6 +37,9 @@
 namespace {
 
 struct BenchRun {
+    qwen4::Qwen4Model::AdaptiveStats cache{};
+    qwen4::ReflexBandit bandit{};
+    double prefill_wall_ms = 0, decode_wall_ms = 0, engine_tok_s = 0;
     std::vector<int32_t> tokens;
     double               tok_s          = 0.0;
     double               accept_rate    = 0.0;
@@ -263,6 +269,34 @@ qwen4::MoESchedMode probe_hardware_roofline(
                 for (int r = 0; r < kReps5; ++r) disp.run_cpu_experts_batch(w0, x.data(), idx3, wt3, 5, y.data());
                 const auto b1 = std::chrono::steady_clock::now();
                 moe_l0_n5_us = std::chrono::duration<double, std::micro>(b1 - b0).count() / kReps5;
+
+                // Experts 0..5 are shared by exactly 1..6 tokens. Use different
+                // signed inputs so an incorrect token lane cannot pass by symmetry.
+                if (w0.gate_exps->dtype == GGML_TYPE_IQ3_S && w0.up_exps->dtype == GGML_TYPE_IQ3_S) {
+                    std::vector<float> inputs(6 * 2048), expected(inputs.size()), actual(inputs.size());
+                    int32_t ids[6 * 8];
+                    float weights[6 * 8];
+                    for (int t = 0; t < 6; ++t) {
+                        for (int j = 0; j < 2048; ++j)
+                            inputs[t * 2048 + j] = 0.08f * std::sin(float(j * (t + 1) + t) * 0.071f);
+                        for (int k = 0; k < 8; ++k) {
+                            ids[t * 8 + k] = (k < 6 && t <= k) ? k : 64 + t * 8 + k;
+                            weights[t * 8 + k] = float(8 - k) / 36.f;
+                        }
+                        disp.run_cpu_experts_direct(w0, inputs.data() + t * 2048, ids + t * 8, weights + t * 8,
+                                                    8, expected.data() + t * 2048);
+                    }
+                    disp.run_cpu_experts_batch_rowtiled(w0, inputs.data(), ids, weights, 6, actual.data());
+                    double err = 0, norm = 0;
+                    for (size_t j = 0; j < actual.size(); ++j) {
+                        const double d = double(actual[j]) - expected[j];
+                        err += d * d;
+                        norm += double(expected[j]) * expected[j];
+                    }
+                    const double rel = norm > 0 ? std::sqrt(err / norm) : 1.0;
+                    if (!(rel < 1e-4)) throw std::runtime_error("IQ3_S shared expert parity failed: " + std::to_string(rel));
+                    std::printf("[SelfTest] IQ3_S shared experts m=1..6: PASS (rel=%.3g)\n", rel);
+                }
             }
         }
 
@@ -390,6 +424,17 @@ static const char* effort_name(EffortLevel e) noexcept {
     return "high";
 }
 
+bool compare_tokens(const char* label, const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    const auto [i, j] = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
+    const bool equal = i == a.end() && j == b.end();
+    std::printf("  [%s] exact=%s lengths=%zu/%zu", label, equal ? "PASS" : "DIFF", a.size(), b.size());
+    if (!equal) std::printf(" first_index=%zu ids=%d/%d (-1=end)", size_t(i - a.begin()),
+                            i == a.end() ? -1 : *i, j == b.end() ? -1 : *j);
+    std::puts("");
+    std::fflush(stdout);
+    return equal;
+}
+
 BenchRun run_generation(
     qwen4::Qwen4Model&          model,
     const qwen4::GgufTokenizer& tokenizer,
@@ -400,8 +445,11 @@ BenchRun run_generation(
     bool                        print_stream,
     EffortLevel                 effort         = EffortLevel::High,
     int32_t                     think_open_id  = -1,
-    int32_t                     think_close_id = -1
+    int32_t                     think_close_id = -1,
+    bool                        verifier_control = false
 ) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
     BenchRun out{};
     std::string effective_prompt = prompt;
     if (effort == EffortLevel::Low) {
@@ -420,7 +468,7 @@ BenchRun run_generation(
     double   prefill_ms = 0.0;
     int32_t  cur_tok    = 0;
 
-    if (draft_k > 0 && model.drafter_available()) {
+    if ((verifier_control || draft_k > 0) && model.drafter_available()) {
         cur_tok = model.prefill_with_mtp(prompt_ids, sampler, pos, &prefill_ms);
     } else {
         model.reset_state();
@@ -503,6 +551,8 @@ BenchRun run_generation(
         return out.tokens.size() < max_gen;
     };
 
+    const auto decode_start = Clock::now();
+    out.prefill_wall_ms = std::chrono::duration<double, std::milli>(decode_start - start).count();
     if (!emit(cur_tok)) return out;
 
     while (out.tokens.size() < max_gen) {
@@ -547,7 +597,7 @@ BenchRun run_generation(
             if (sr.tree_b2_hit) ++out.tree_b2_hits;
             {
                 const uint32_t kb = std::min<uint32_t>(sr.drafted_count, 5u);
-                out.k_emitted[kb] += sr.emitted_tokens.size();
+                // Count only tokens actually returned, excluding EOS and overshoot.
                 out.k_ms[kb]      += sr.total_ms;
                 out.k_rounds[kb]  += 1u;
             }
@@ -556,9 +606,18 @@ BenchRun run_generation(
             bool keep_going = true;
             for (int32_t tid : sr.emitted_tokens) {
                 cur_tok = tid;
-                if (!emit(tid)) { keep_going = false; break; }
+                const size_t before = out.tokens.size();
+                keep_going = emit(tid);
+                out.k_emitted[std::min<uint32_t>(sr.drafted_count, 5u)] += out.tokens.size() - before;
+                if (!keep_going) break;
             }
             if (!keep_going) break;
+        } else if (verifier_control) {
+            const auto t = Clock::now();
+            cur_tok = model.greedy_verifier_step(cur_tok, pos++);
+            gen_ms += std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+            ++rounds;
+            if (!emit(cur_tok)) break;
         } else {
             const auto st = model.forward_token(cur_tok, pos++, sampler);
             gen_ms += st.elapsed_ms;
@@ -568,9 +627,15 @@ BenchRun run_generation(
         }
     }
 
+    // Drain the last asynchronous rollback/ingest before taking the wall time.
+    if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("benchmark CUDA sync failed");
+    out.decode_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - decode_start).count();
+    out.bandit = model.reflex_bandit();
+    out.cache = model.adaptive_stats();
     const size_t gen_count = (out.tokens.size() > 1) ? (out.tokens.size() - 1) : 0;
-    if (gen_count > 0 && gen_ms > 0.0) {
-        out.tok_s          = (gen_count * 1000.0) / gen_ms;
+    if (gen_count > 0 && out.decode_wall_ms > 0.0) {
+        out.engine_tok_s   = gen_ms > 0 ? (gen_count * 1000.0) / gen_ms : 0;
+        out.tok_s          = (gen_count * 1000.0) / out.decode_wall_ms;
         out.accept_rate    = total_drafted > 0 ? (100.0 * total_accepted / total_drafted) : 0.0;
         out.avg_emitted    = rounds > 0 ? (static_cast<double>(gen_count) / rounds) : 1.0;
         out.avg_uniq_exps  = rounds > 0 ? (static_cast<double>(uniq_exps_acc) / (rounds * 40.0)) : 8.0;
@@ -1048,6 +1113,7 @@ static void run_chat_turn(
 }
 
 int main(int argc, char** argv) {
+    const auto startup = std::chrono::steady_clock::now();
     SetConsoleOutputCP(CP_UTF8);
 #ifdef _WIN32
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
@@ -1059,6 +1125,13 @@ int main(int argc, char** argv) {
 #endif
     try {
         bool        run_bench        = false;
+        bool        parity_only      = false;
+        std::string cache_prompts;
+        bool compare_phases = false;
+        bool        bench_core       = false;
+        bool        adaptive_cache   = false;
+        uint32_t    hot_cap_mib = 1050;
+        uint32_t    bench_runs = 5, bench_tokens = 160, bench_seed = 42;
         bool        run_serve        = false;
         bool        no_selftest      = false;
         bool        no_dp4a          = false;
@@ -1082,8 +1155,32 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--help" || arg == "-h") {
-                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench] [--serve] [--host ADDR] [--port N] [--cors-origin ORIGIN] [--no-selftest] [--no-dp4a] [--spin-us N] [--moe-sched auto|l1|row] [--large-pages] [--large-pages-gib F] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
+                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench | --bench-core | --bench-parity | --bench-cache FILE | --bench-phase5 FILE] [--bench-runs odd-1..31] [--bench-tokens 2..160 (cache: 2..1024)] [--bench-seed N] [--serve] [--host ADDR] [--port N] [--cors-origin ORIGIN] [--no-selftest] [--no-dp4a] [--hot-cap-mib N] [--adaptive-cache] [--spin-us N] [--moe-sched auto|l1|row] [--large-pages] [--large-pages-gib F] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
                 return 0;
+            } else if (arg == "--bench-runs" || arg == "--bench-tokens" || arg == "--bench-seed" || arg == "--hot-cap-mib") {
+                if (++i >= argc) throw std::invalid_argument("missing benchmark argument");
+                const std::string_view value(argv[i]);
+                uint32_t n = 0;
+                auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+                if (ec != std::errc{} || end != value.data() + value.size() ||
+                    (arg == "--bench-runs" && (n < 1 || n > 31 || n % 2 == 0)) ||
+                    (arg == "--bench-tokens" && (n < 2 || n > 1024)))
+                    throw std::invalid_argument("invalid value for " + std::string(arg));
+                if (arg == "--bench-runs") bench_runs = n;
+                else if (arg == "--bench-tokens") bench_tokens = n;
+                else if (arg == "--hot-cap-mib") hot_cap_mib = n;
+                else bench_seed = n;
+            } else if (arg == "--adaptive-cache") {
+                adaptive_cache = true;
+            } else if (arg == "--bench-cache" || arg == "--bench-phase5") {
+                if (!cache_prompts.empty()) throw std::invalid_argument("choose one cache comparison");
+                compare_phases = arg == "--bench-phase5";
+                if (++i >= argc || !*argv[i]) throw std::invalid_argument("missing cache prompt file");
+                cache_prompts = argv[i];
+            } else if (arg == "--bench-core") {
+                bench_core = run_bench = true;
+            } else if (arg == "--bench-parity") {
+                parity_only = run_bench = true;
             } else if (arg == "--bench") {
                 run_bench = true;
             } else if (arg == "--serve") {
@@ -1130,6 +1227,16 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!cache_prompts.empty()) {
+            if (run_bench || run_serve || adaptive_cache)
+                throw std::invalid_argument("cache comparison selects both modes and must run alone");
+            run_bench = true;
+            hot_cap_mib = std::min(hot_cap_mib, 512u);
+        } else if (bench_tokens > 160) {
+            throw std::invalid_argument("only --bench-cache supports more than 160 tokens");
+        }
+        if ((bench_core && parity_only) || ((parity_only || bench_core) && run_serve))
+            throw std::invalid_argument("choose one of --bench-core, --bench-parity or --serve");
         if (max_seq_len > 32768u && kv_mode == qwen4::KvCacheMode::FP16) {
             kv_mode = qwen4::KvCacheMode::K8V4;
             std::printf("[Engine] --ctx %u exceeds 32K FP16 limit on 6 GB VRAM -> auto-enabled --kv k8v4\n", max_seq_len);
@@ -1204,7 +1311,9 @@ int main(int argc, char** argv) {
             model.init_draft_vocab(build_ascii_draft_vocab(tokenizer, model.config().vocab_size, 32768u));
         }
 
-        const uint32_t hot_budget_mib = use_dflash2 ? 1050u : 480u;
+        // Keep adaptive placement inside the Phase 3 laptop budget, including rebuilds.
+        if (adaptive_cache) hot_cap_mib = std::min(hot_cap_mib, 512u);
+        const uint32_t hot_budget_mib = std::min(hot_cap_mib, use_dflash2 ? 1050u : 480u);
         const uint32_t hot_min_free   = use_dflash2
                                             ? ((kv_mode == qwen4::KvCacheMode::FP16) ? 1145u : 1160u)
                                             : ((kv_mode == qwen4::KvCacheMode::FP16) ? 990u  : 940u);
@@ -1235,26 +1344,21 @@ int main(int argc, char** argv) {
                     model.drafter_available() ? "READY (Tier-1 VRAM)" : "unavailable",
                     vram_free / GiB, vram_total / GiB);
 
-        if (!no_selftest) {
-        if (run_bench) {
+        if (run_bench && !no_selftest && !parity_only) {
             const auto won_sched = probe_hardware_roofline(loader, pool, moe_sched);
             qwen4::MoEDispatcher::set_default_sched_mode(won_sched);
         } else if (moe_sched != qwen4::MoESchedMode::Auto) {
             qwen4::MoEDispatcher::set_default_sched_mode(moe_sched);
         }
+        if (!no_selftest) {
         model.self_test_strike2_kernels();
         {
             const auto dp = model.self_test_q8_dp4a_vs_fp32();
             const bool dp_ok = (dp.max_rel_err >= 0.0f && dp.max_rel_err < 1e-2f);
             const bool use_dp = (!no_dp4a && dp.auto_enabled);
             model.set_q8_dp4a_enabled(use_dp);
-            std::printf("[SelfTest] Q8_0 SoA dp4a vs FP32      : %s (rel=%.2e | N=1 %.0f/%.0fus N=4 %.0f/%.0fus N=6 %.0f/%.0fus | N=4 %.1f/%.1f GB/s | active=%s)\n",
-                        dp_ok ? "PASS" : "FAIL", dp.max_rel_err,
-                        dp.fp32_us[0], dp.dp4a_us[0],
-                        dp.fp32_us[1], dp.dp4a_us[1],
-                        dp.fp32_us[2], dp.dp4a_us[2],
-                        dp.fp32_gbs[1], dp.dp4a_gbs[1],
-                        use_dp ? "dp4a" : "fp32");
+            std::printf("[SelfTest] Q8_0 SoA dp4a vs FP32      : %s (rel=%.2e | active=%s)\n",
+                        dp_ok ? "PASS" : "FAIL", dp.max_rel_err, use_dp ? "tuned" : "fp32");
         }
         {
             const float hc_err = model.self_test_fused_hc_kernel();
@@ -1400,8 +1504,14 @@ int main(int argc, char** argv) {
         }
         } // !no_selftest
 
+        if (run_bench && !model.drafter_available()) throw std::runtime_error("benchmark requires a drafter");
         if (model.drafter_available()) {
             model.set_hot_cache_enabled(false);
+            model.set_adaptive_cache(adaptive_cache);
+            if (adaptive_cache && !model.adaptive_cache_active()) {
+                std::printf("[Adaptive] No movable slots. Check the expert profile and VRAM budget.\n");
+                if (run_bench) throw std::runtime_error("adaptive benchmark requires a populated HotCache");
+            }
 
             // Apply proven optimal defaults for fast-boot and chat
             qwen4::SpecConfig sc{};
@@ -1416,7 +1526,6 @@ int main(int argc, char** argv) {
             model.set_pool_spin_us(spin_us);
 
             uint32_t best_k = use_dflash2 ? 5u : 3u;
-            double   best_s = 0.0;
 
             if (run_bench) {
                 qwen4::SamplerParams greedy{};
@@ -1426,11 +1535,81 @@ int main(int argc, char** argv) {
                 stoch_bench.top_k       = 20;
                 stoch_bench.top_p       = 0.95f;
                 const std::string bench_prompt = "implement binary search in c++";
-                constexpr uint32_t kBenchToks  = 160;
+                const uint32_t kBenchToks = bench_tokens;
                 const uint32_t bench_k = use_dflash2 ? 5u : 3u;
 
                 std::printf("\n=== Lean Benchmark Suite (%u greedy tokens, --bench) ===\n", kBenchToks);
-                run_generation(model, tokenizer, bench_prompt, greedy, 0, 24, false);
+                std::printf("[Setup] seed=%u hot=%u dp4a=%d ctx=%u spin_us=%u\n", bench_seed, model.static_hot_expert_count(),
+                            model.q8_dp4a_enabled(), model.config().max_seq_len, model.pool_spin_us());
+                std::printf("[Startup] %.1f ms to benchmark, including enabled startup tests\n",
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startup).count());
+                auto check_headroom = [] {
+                    size_t free = 0, total = 0;
+                    if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cannot read VRAM headroom");
+                    if (free < 880ull * 1024 * 1024)
+                        throw std::runtime_error("benchmark below WDDM safety margin (880 MiB), reduce --hot-cap-mib");
+                    return free / (1024 * 1024);
+                };
+                check_headroom();
+                if (parity_only) {
+                    sc.use_reflex_bandit = false;
+                    model.set_spec_config(sc);
+                    model.seed_sampling(bench_seed);
+                    auto legacy = run_generation(model, tokenizer, bench_prompt, greedy, 0, kBenchToks, false);
+                    if (model.adaptive_cache_active()) {
+                        const auto chunk = tokenizer.encode_chat_prompt(bench_prompt);
+                        std::vector<int32_t> ids;
+                        constexpr size_t prefill_test_length = 258; // Cross the steady-state boundary at 256.
+                        while (ids.size() < prefill_test_length) ids.insert(ids.end(), chunk.begin(), chunk.end());
+                        ids.resize(prefill_test_length);
+                        uint32_t pos = 0;
+                        const auto full = model.prefill_with_mtp(ids, greedy, pos);
+                        const auto full_stats = model.adaptive_stats();
+                        model.prefill_with_mtp({ids.begin(), ids.begin() + 31}, greedy, pos);
+                        const auto split = model.continue_prefill_with_mtp({ids.begin() + 31, ids.end()}, pos, greedy);
+                        const auto split_stats = model.adaptive_stats();
+                        if (std::min(full_stats.min_free_mib, split_stats.min_free_mib) < 880)
+                            throw std::runtime_error("split prefill below WDDM margin");
+                        if (full != split || pos != ids.size() || !full_stats.swaps ||
+                            full_stats.swaps != split_stats.swaps || full_stats.hits != split_stats.hits ||
+                            split_stats.routes != ids.size() * 40 * 8)
+                            throw std::runtime_error("adaptive split prefill parity failed");
+                        std::printf("[Adaptive] full vs split prefill PASS (31+%zu tokens, %u swaps)\n",
+                                    ids.size() - 31, split_stats.swaps);
+                    }
+                    std::vector<int32_t> tuned_ids;
+                    auto check = [&](const char* label, bool fixed) {
+                        check_headroom();
+                        const bool widths_ok = !fixed || model.benchmark_verify_widths(tokenizer.encode_chat_prompt(bench_prompt), bench_runs);
+                        model.seed_sampling(bench_seed);
+                        auto control = run_generation(model, tokenizer, bench_prompt, greedy, 0, kBenchToks, false, EffortLevel::High, -1, -1, true);
+                        model.seed_sampling(bench_seed);
+                        auto spec = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
+                        std::printf("[Parity] %s hot=%u dp4a=%d\n", label, model.static_hot_expert_count(), model.q8_dp4a_enabled());
+                        if (adaptive_cache)
+                            std::printf("[Adaptive] control/spec swaps=%u/%u upload=%.1f MiB updates=%.2f ms\n",
+                                        control.cache.swaps, spec.cache.swaps, spec.cache.bytes / (1024. * 1024.), spec.cache.update_ms);
+                        compare_tokens("legacy vs spec", legacy.tokens, spec.tokens);
+                        if (model.q8_dp4a_enabled()) tuned_ids = spec.tokens;
+                        else if (fixed && !tuned_ids.empty()) compare_tokens("tuned vs fp32", tuned_ids, spec.tokens);
+                        const auto [a, b] = std::mismatch(legacy.tokens.begin(), legacy.tokens.end(), control.tokens.begin(), control.tokens.end());
+                        if (a != legacy.tokens.begin() && a != legacy.tokens.end() && b != control.tokens.end())
+                            model.diagnose_greedy_prefix(tokenizer.encode_chat_prompt(bench_prompt),
+                                                         {legacy.tokens.begin(), a}, *a, *b);
+                        std::printf("[Parity] free=%zu MiB\n", check_headroom());
+                        return compare_tokens("verifier vs spec", control.tokens, spec.tokens) && widths_ok;
+                    };
+                    bool ok = check("configured", true);
+                    if (model.q8_dp4a_enabled()) {
+                        model.set_q8_dp4a_enabled(false);
+                        ok &= check("fp32", true);
+                    }
+                    if (model.static_hot_expert_count()) {
+                        model.clear_static_hot_cache();
+                        ok &= check("fp32 CPU experts", false);
+                    }
+                    return ok ? 0 : 2;
+                }
 
                 // Phase D3: Verify-row cost calibration (c_W)
                 const auto vc = model.calibrate_verify_cost();
@@ -1453,58 +1632,128 @@ int main(int argc, char** argv) {
                 sc.use_reflex_bandit = false;
                 model.set_spec_config(sc);
 
-                const auto r0 = run_generation(model, tokenizer, bench_prompt, greedy, 0, kBenchToks, false);
-                std::printf("  [Baseline K=0] %.2f tok/s\n", r0.tok_s);
-                best_s = r0.tok_s;
-
-                const auto r2 = run_generation(model, tokenizer, bench_prompt, greedy, use_dflash2 ? bench_k : 2, kBenchToks, false);
-                const bool exact2 = (r2.tokens == r0.tokens);
-                const double r2_other = r2.avg_verify_ms - (r2.avg_stage_ms + r2.avg_cpu_moe_ms + r2.avg_lm_sync_ms + r2.avg_mtp_ref_ms);
-                std::printf("  [%s] %.2f tok/s (%.2fx) | exact=%s | accept=%.1f%% | %.2f tok/rnd | uniq=%.1f/24 | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                            use_dflash2 ? "DFlash2  K=5" : "MTP      K=2",
-                            r2.tok_s, r2.tok_s / std::max(r0.tok_s, 1e-6), exact2 ? (use_dflash2 ? "0-DIFF" : "PASS") : "DIFF",
-                            r2.accept_rate, r2.avg_emitted, r2.avg_uniq_exps,
-                            r2.avg_draft_ms, r2.avg_verify_ms,
-                            r2.avg_stage_ms, r2.avg_cpu_moe_ms, r2.avg_lm_sync_ms, r2.avg_mtp_ref_ms, r2_other);
-                best_s = std::max(best_s, r2.tok_s);
-
-                const auto ra600 = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
-                const double a600_other = ra600.avg_verify_ms - (ra600.avg_stage_ms + ra600.avg_cpu_moe_ms + ra600.avg_lm_sync_ms + ra600.avg_mtp_ref_ms);
-                const double ra600_ovh = ra600.avg_cpu_moe_ms - ra600.avg_cpu_p1_ms - ra600.avg_cpu_p2_ms;
-                std::printf("  [Adapt+Suf spin=600us] %.2f tok/s (%.2fx | ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
-                            ra600.tok_s, ra600.tok_s / std::max(r0.tok_s, 1e-6), ra600.avg_draft_ms + ra600.avg_verify_ms,
-                            ra600.accept_rate, ra600.avg_emitted, ra600.avg_draft_k, ra600.suffix_pct, ra600.avg_uniq_exps, ra600.hot_l0_23_pct, ra600.hot_l24_39_pct,
-                            ra600.avg_draft_ms, ra600.avg_verify_ms,
-                            ra600.avg_stage_ms, ra600.avg_cpu_moe_ms, ra600.avg_lm_sync_ms, ra600.avg_mtp_ref_ms, a600_other);
+                auto measure = [&](const char* name, const std::string& prompt, const qwen4::SamplerParams& params,
+                                   uint32_t k, uint32_t limit, bool control = false) {
+                    std::vector<BenchRun> samples;
+                    std::vector<double> latencies;
+                    auto min_free = check_headroom();
+                    const auto cap = std::min(limit, bench_tokens);
+                    std::printf("  [%s] cap=%u K<=%u spin=%u ", name, cap, k, model.pool_spin_us());
+                    for (uint32_t i = 0; i <= bench_runs; ++i) {
+                        model.seed_sampling(bench_seed);
+                        auto trial = run_generation(model, tokenizer, prompt, params, k, cap, false,
+                                                    EffortLevel::High, -1, -1, control);
+                        min_free = std::min({min_free, check_headroom(), trial.cache.min_free_mib});
+                        if (min_free < 880) throw std::runtime_error("adaptive update below WDDM margin");
+                        if (trial.tokens.size() < 2) throw std::runtime_error("benchmark ended before decode");
+                        if (i == 0) {
+                            std::printf("warmup=%.2f | wall tok/s:", trial.tok_s);
+                            continue;
+                        }
+                        std::printf(" %.2f", trial.tok_s);
+                        latencies.push_back(trial.decode_wall_ms / (trial.tokens.size() - 1));
+                        samples.push_back(std::move(trial));
+                    }
+                    std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.tok_s < b.tok_s; });
+                    std::sort(latencies.begin(), latencies.end());
+                    auto& mid = samples[samples.size() / 2];
+                    const auto p95 = latencies[(95 * latencies.size() - 1) / 100];
+                    std::printf(" | median=%.2f p95=%.2f ms/tok | TTFT=%.1fms decode=%.1fms tokens=%zu engine=%.2f tok/s min_free=%zuMiB\n",
+                                mid.tok_s, p95, mid.prefill_wall_ms, mid.decode_wall_ms, mid.tokens.size() - 1, mid.engine_tok_s, min_free);
+                    if (mid.cache.routes)
+                        std::printf("  [Adaptive] swaps=%u upload=%.1f MiB updates=%.2f ms committed hit=%.2f%% static-on-same-routes=%.2f%%\n",
+                                    mid.cache.swaps, mid.cache.bytes / (1024. * 1024.), mid.cache.update_ms,
+                                    100. * mid.cache.hits / mid.cache.routes, 100. * mid.cache.original_hits / mid.cache.routes);
+                    for (const auto& trial : samples) {
+                        if (trial.tokens != mid.tokens) {
+                            compare_tokens("repeat variability", mid.tokens, trial.tokens);
+                            if (params.temperature <= 0) throw std::runtime_error("greedy repeat mismatch");
+                            break;
+                        }
+                    }
+                    std::fflush(stdout);
+                    return std::move(mid);
+                };
+                if (!cache_prompts.empty()) {
+                    std::ifstream input(cache_prompts);
+                    std::string prompt;
+                    unsigned index = 0;
+                    bool ok = true;
+                    while (std::getline(input, prompt)) {
+                        if (prompt.empty()) continue;
+                        const auto length = tokenizer.encode_chat_prompt(prompt).size();
+                        if (length + kBenchToks + bench_k + 2 > model.config().max_seq_len)
+                            throw std::runtime_error("cache benchmark prompt exceeds context budget");
+                        // Reverse the order on alternate prompts to balance thermal drift.
+                        std::array<BenchRun, 2> results;
+                        for (unsigned pass = 0; pass < 2; ++pass) {
+                            const bool enabled = (index + pass) % 2 != 0;
+                            model.set_adaptive_cache(enabled || compare_phases, compare_phases && !enabled);
+                            if ((enabled || compare_phases) && !model.adaptive_cache_active())
+                                throw std::runtime_error("cache comparison requires a populated HotCache");
+                            std::printf("[Cache] prompt=%u input=%zu mode=%s\n", index + 1, length,
+                                        compare_phases ? (enabled ? "phase5" : "phase4") : (enabled ? "adaptive" : "static"));
+                            auto& result = results[enabled];
+                            result = measure("greedy", prompt, greedy, bench_k, kBenchToks);
+                            model.seed_sampling(bench_seed);
+                            auto serial = run_generation(model, tokenizer, prompt, greedy, 0, kBenchToks,
+                                                         false, EffortLevel::High, -1, -1, true);
+                            const auto free = std::min(check_headroom(), serial.cache.min_free_mib);
+                            if (free < 880) throw std::runtime_error("serial check below WDDM margin");
+                            std::printf("  [Control] min_free=%zuMiB accept=%.1f%% cpu=%.2fms/round K=%.2f emitted=%.2f suffix=%.1f%%\n",
+                                        free, result.accept_rate, result.avg_cpu_moe_ms, result.avg_draft_k, result.avg_emitted, result.suffix_pct);
+                            ok &= compare_tokens("verifier vs spec", serial.tokens, result.tokens);
+                            std::fflush(stdout);
+                        }
+                        compare_tokens(compare_phases ? "phase4 vs phase5" : "static vs adaptive", results[0].tokens, results[1].tokens);
+                        ++index;
+                    }
+                    if (!index || input.bad()) throw std::runtime_error("empty or unreadable cache prompt file");
+                    return ok ? 0 : 2;
+                }
+                const auto r0 = measure("legacy K=0", bench_prompt, greedy, 0, kBenchToks);
+                const auto reference = measure("verifier K=0", bench_prompt, greedy, 0, kBenchToks, true);
+                const auto adaptive = measure("Adapt+Suf greedy", bench_prompt, greedy, bench_k, kBenchToks);
+                std::printf("  [Speedup] %.2fx vs verifier K=0, %.2fx vs legacy K=0\n",
+                            adaptive.tok_s / reference.tok_s, adaptive.tok_s / r0.tok_s);
+                compare_tokens("legacy vs spec", r0.tokens, adaptive.tokens);
+                if (!compare_tokens("verifier vs spec", reference.tokens, adaptive.tokens)) return 2;
+                const double adaptive_other = adaptive.avg_verify_ms - (adaptive.avg_stage_ms + adaptive.avg_cpu_moe_ms + adaptive.avg_lm_sync_ms + adaptive.avg_mtp_ref_ms);
+                const double adaptive_ovh = adaptive.avg_cpu_moe_ms - adaptive.avg_cpu_p1_ms - adaptive.avg_cpu_p2_ms;
+                std::printf("  [Adapt+Suf greedy] %.2f tok/s (%.2fx vs verifier | ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (stage_wait=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                            adaptive.tok_s, adaptive.tok_s / reference.tok_s, adaptive.avg_draft_ms + adaptive.avg_verify_ms,
+                            adaptive.accept_rate, adaptive.avg_emitted, adaptive.avg_draft_k, adaptive.suffix_pct, adaptive.avg_uniq_exps, adaptive.hot_l0_23_pct, adaptive.hot_l24_39_pct,
+                            adaptive.avg_draft_ms, adaptive.avg_verify_ms,
+                            adaptive.avg_stage_ms, adaptive.avg_cpu_moe_ms, adaptive.avg_lm_sync_ms, adaptive.avg_mtp_ref_ms, adaptive_other);
                 std::printf("      -> cpu breakdown: L0-23=%.1fms L24-39=%.1fms | P1=%.1fms P2=%.1fms overhead=%.1fms\n",
-                            ra600.avg_cpu_l0_23, ra600.avg_cpu_l24_39, ra600.avg_cpu_p1_ms, ra600.avg_cpu_p2_ms, ra600_ovh);
-                std::printf("      -> oth breakdown: sample=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
-                            ra600.avg_sample_ms, ra600.avg_rollback_ms, ra600.avg_ingest_ms, ra600.avg_ple_ms,
-                            std::max(0.0, a600_other - ra600.avg_ple_ms));
+                            adaptive.avg_cpu_l0_23, adaptive.avg_cpu_l24_39, adaptive.avg_cpu_p1_ms, adaptive.avg_cpu_p2_ms, adaptive_ovh);
+                std::printf("      -> overlapping counters: lm_sync=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
+                            adaptive.avg_sample_ms, adaptive.avg_rollback_ms, adaptive.avg_ingest_ms, adaptive.avg_ple_ms,
+                            std::max(0.0, adaptive_other - adaptive.avg_ple_ms));
                 std::printf("      -> gpu/draft xray: gpu(L0-23=%.1fms L24-39=%.1fms) | draft(blk=%.1f lm=%.1f sel=%.1f) | misc(flt=%.1f gl=%.1f) | ple(q=%.1f sync=%.1f pend=%.1f fb=%.1f sub=%.1fms wt=%.1fms)\n",
-                            ra600.avg_gpu_l0_23, ra600.avg_gpu_l24_39,
-                            ra600.avg_draft_blk, ra600.avg_draft_lm, ra600.avg_draft_sel,
-                            ra600.avg_misc_flt, ra600.avg_misc_gl,
-                            ra600.avg_ple_q, ra600.avg_ple_sync, ra600.avg_ple_pend, ra600.avg_ple_fb,
-                            ra600.avg_ple_sub_ms, ra600.avg_ple_wait_ms);
+                            adaptive.avg_gpu_l0_23, adaptive.avg_gpu_l24_39,
+                            adaptive.avg_draft_blk, adaptive.avg_draft_lm, adaptive.avg_draft_sel,
+                            adaptive.avg_misc_flt, adaptive.avg_misc_gl,
+                            adaptive.avg_ple_q, adaptive.avg_ple_sync, adaptive.avg_ple_pend, adaptive.avg_ple_fb,
+                            adaptive.avg_ple_sub_ms, adaptive.avg_ple_wait_ms);
                 {
                     std::printf("      -> per-K tok/s:");
                     for (uint32_t k = 1u; k <= bench_k; ++k) {
-                        const double tps_k = (ra600.k_ms[k] > 0.0) ? ((ra600.k_emitted[k] * 1000.0) / ra600.k_ms[k]) : 0.0;
-                        std::printf(" K%u=%.1f(%llur)", k, tps_k, static_cast<unsigned long long>(ra600.k_rounds[k]));
+                        const double tps_k = (adaptive.k_ms[k] > 0.0) ? ((adaptive.k_emitted[k] * 1000.0) / adaptive.k_ms[k]) : 0.0;
+                        std::printf(" K%u=%.1f(%llur)", k, tps_k, static_cast<unsigned long long>(adaptive.k_rounds[k]));
                     }
                     std::printf("\n");
                 }
-                best_s = std::max(best_s, ra600.tok_s);
+                if (bench_core) return 0;
 
-                const auto ras = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
+                const auto ras = measure("adaptive stochastic", bench_prompt, stoch_bench, bench_k, kBenchToks);
                 const double as_other = ras.avg_verify_ms - (ras.avg_stage_ms + ras.avg_cpu_moe_ms + ras.avg_lm_sync_ms + ras.avg_mtp_ref_ms);
-                std::printf("  [Stoch Adapt+Suf] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%% b2=%llu) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                std::printf("  [Stoch Adapt+Suf] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%% b2=%llu) | uniq=%.1f hot_L0_23=%.1f%% hot_L24_39=%.1f%% | draft=%.1fms verify=%.1fms (stage_wait=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                             ras.tok_s, ras.avg_draft_ms + ras.avg_verify_ms,
                             ras.accept_rate, ras.avg_emitted, ras.avg_draft_k, ras.suffix_pct, static_cast<unsigned long long>(ras.tree_b2_hits), ras.avg_uniq_exps, ras.hot_l0_23_pct, ras.hot_l24_39_pct,
                             ras.avg_draft_ms, ras.avg_verify_ms,
                             ras.avg_stage_ms, ras.avg_cpu_moe_ms, ras.avg_lm_sync_ms, ras.avg_mtp_ref_ms, as_other);
-                std::printf("      -> oth breakdown: sample=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
+                std::printf("      -> overlapping counters: lm_sync=%.1fms rollback=%.1fms ingest=%.1fms ple=%.1fms misc=%.1fms\n",
                             ras.avg_sample_ms, ras.avg_rollback_ms, ras.avg_ingest_ms, ras.avg_ple_ms,
                             std::max(0.0, as_other - ras.avg_ple_ms));
                 std::printf("      -> gpu/draft xray: gpu(L0-23=%.1fms L24-39=%.1fms) | draft(blk=%.1f lm=%.1f sel=%.1f) | misc(flt=%.1f gl=%.1f) | ple(q=%.1f sync=%.1f pend=%.1f fb=%.1f sub=%.1fms wt=%.1fms)\n",
@@ -1518,10 +1767,11 @@ int main(int argc, char** argv) {
                 sc.use_reflex_bandit = true;
                 model.set_spec_config(sc);
 
-                const auto rbg = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
-                const auto bg  = model.reflex_bandit();
-                std::printf("  [ReflexBandit Greedy] %.2f tok/s (%.2fx | ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
-                            rbg.tok_s, rbg.tok_s / std::max(r0.tok_s, 1e-6), rbg.avg_draft_ms + rbg.avg_verify_ms,
+                const auto rbg = measure("bandit greedy", bench_prompt, greedy, bench_k, kBenchToks);
+                if (!compare_tokens("verifier vs bandit", reference.tokens, rbg.tokens)) return 2;
+                const auto bg = rbg.bandit;
+                std::printf("  [ReflexBandit Greedy] %.2f tok/s (%.2fx vs verifier | ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
+                            rbg.tok_s, rbg.tok_s / reference.tok_s, rbg.avg_draft_ms + rbg.avg_verify_ms,
                             rbg.accept_rate, rbg.avg_emitted, rbg.avg_draft_k);
                 if (use_dflash2) {
                     std::printf("%llu/%llu/%llu/%llu/%llu/%llu\n",
@@ -1539,8 +1789,8 @@ int main(int argc, char** argv) {
                                 static_cast<unsigned long long>(bg.arm_pulls[3]));
                 }
 
-                const auto rbs = run_generation(model, tokenizer, bench_prompt, stoch_bench, bench_k, kBenchToks, false);
-                const auto bs  = model.reflex_bandit();
+                const auto rbs = measure("bandit stochastic", bench_prompt, stoch_bench, bench_k, kBenchToks);
+                const auto bs = rbs.bandit;
                 std::printf("  [ReflexBandit Stoch ] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f) | arms=",
                             rbs.tok_s, rbs.avg_draft_ms + rbs.avg_verify_ms,
                             rbs.accept_rate, rbs.avg_emitted, rbs.avg_draft_k);
@@ -1561,29 +1811,23 @@ int main(int argc, char** argv) {
                 }
 
                 const bool bandit_won =
-                    ((rbg.tok_s >= ra600.tok_s * 0.98) && (rbs.tok_s >= ras.tok_s)) ||
-                    ((rbg.tok_s + rbs.tok_s) >= (ra600.tok_s + ras.tok_s));
+                    ((rbg.tok_s >= adaptive.tok_s * 0.98) && (rbs.tok_s >= ras.tok_s)) ||
+                    ((rbg.tok_s + rbs.tok_s) >= (adaptive.tok_s + ras.tok_s));
                 sc.use_reflex_bandit = bandit_won;
                 model.set_spec_config(sc);
                 std::printf("  [Bandit Select] %s (Greedy: %.2f vs %.2f | Stoch: %.2f vs %.2f tok/s)\n",
                             bandit_won ? "ReflexBandit ON" : "Static AdaptK",
-                            rbg.tok_s, ra600.tok_s, rbs.tok_s, ras.tok_s);
-                best_s = std::max(best_s, rbg.tok_s);
+                            rbg.tok_s, adaptive.tok_s, rbs.tok_s, ras.tok_s);
 
                 model.set_turbo_tail_skip(true);
-                const auto rt = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, kBenchToks, false);
+                const auto rt = measure("turbo greedy", bench_prompt, greedy, bench_k, kBenchToks);
                 model.set_turbo_tail_skip(false);
                 const double t_other = rt.avg_verify_ms - (rt.avg_stage_ms + rt.avg_cpu_moe_ms + rt.avg_lm_sync_ms + rt.avg_mtp_ref_ms);
-                std::printf("  [Turbo TailSkip-M1] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (gpu=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
+                std::printf("  [Turbo TailSkip-M1] %.2f tok/s (ms/rnd=%.1f) | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | uniq=%.1f | draft=%.1fms verify=%.1fms (stage_wait=%.1f cpu=%.1f lm=%.1f ref=%.1f oth=%.1f)\n",
                             rt.tok_s, rt.avg_draft_ms + rt.avg_verify_ms,
                             rt.accept_rate, rt.avg_emitted, rt.avg_draft_k, rt.suffix_pct, rt.avg_uniq_exps,
                             rt.avg_draft_ms, rt.avg_verify_ms,
                             rt.avg_stage_ms, rt.avg_cpu_moe_ms, rt.avg_lm_sync_ms, rt.avg_mtp_ref_ms, t_other);
-
-                if (model.static_hot_expert_count() == 0u) {
-                    model.save_hot_freq_file(hot_freq_path);
-                    model.build_static_iq3s_hot_cache(hot_budget_mib, hot_min_free);
-                }
 
                 const std::string edit_prompt =
                     "Refactor this C++ struct cleanly by adding a `void clear()` method, keeping all existing methods and names unchanged:\n"
@@ -1611,7 +1855,7 @@ int main(int argc, char** argv) {
                     "    }\n"
                     "};\n"
                     "```";
-                const auto rce = run_generation(model, tokenizer, edit_prompt, greedy, bench_k, 120u, false);
+                const auto rce = measure("code edit", edit_prompt, greedy, bench_k, 120u);
                 std::printf("  [CodeEdit Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%%) | draft=%.1fms verify=%.1fms\n",
                             rce.tok_s, rce.accept_rate, rce.avg_emitted, rce.avg_draft_k, rce.suffix_pct,
                             rce.avg_draft_ms, rce.avg_verify_ms);
@@ -1623,19 +1867,15 @@ int main(int argc, char** argv) {
 
                     cs_sc.use_reflex_bandit = false;
                     model.set_spec_config(cs_sc);
-                    const auto rcs_ad = run_generation(
-                        model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false
-                    );
+                    const auto rcs_ad = measure("chat adaptive", "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u);
                     std::printf("  [ChatStoch Adapt+Suf] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f suf=%.1f%% b2=%llu) | draft=%.1fms verify=%.1fms\n",
                                 rcs_ad.tok_s, rcs_ad.accept_rate, rcs_ad.avg_emitted, rcs_ad.avg_draft_k, rcs_ad.suffix_pct, static_cast<unsigned long long>(rcs_ad.tree_b2_hits),
                                 rcs_ad.avg_draft_ms, rcs_ad.avg_verify_ms);
 
                     cs_sc.use_reflex_bandit = true;
                     model.set_spec_config(cs_sc);
-                    const auto rcs = run_generation(
-                        model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false
-                    );
-                    const auto csb = model.reflex_bandit();
+                    const auto rcs = measure("chat bandit", "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u);
+                    const auto csb = rcs.bandit;
                     std::printf("  [ChatStoch Bandit   ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f b2=%llu) | arms=",
                                 rcs.tok_s, rcs.accept_rate, rcs.avg_emitted, rcs.avg_draft_k, static_cast<unsigned long long>(rcs.tree_b2_hits));
                     if (use_dflash2) {
@@ -1655,7 +1895,7 @@ int main(int argc, char** argv) {
                     }
 
                     const double bandit_avg = (rbg.tok_s + rbs.tok_s + rcs.tok_s) / 3.0;
-                    const double adapt_avg  = (ra600.tok_s + ras.tok_s + rcs_ad.tok_s) / 3.0;
+                    const double adapt_avg  = (adaptive.tok_s + ras.tok_s + rcs_ad.tok_s) / 3.0;
                     const bool   final_bandit = (bandit_avg >= adapt_avg);
                     auto final_sc = prev_sc;
                     final_sc.use_reflex_bandit = final_bandit;
@@ -1666,14 +1906,16 @@ int main(int argc, char** argv) {
 
                     // Strike E5.1: Cost-gated 2-Branch Tree A/B
                     model.set_tree_spec_enabled(false);
-                    const auto r_toff = run_generation(model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false);
+                    const auto r_toff = measure("tree off", "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u);
                     model.set_tree_spec_enabled(true);
-                    const auto r_ton  = run_generation(model, tokenizer, "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u, false);
+                    const auto r_ton = measure("tree on", "Hello! Introduce yourself rudely", stoch_bench, bench_k, 120u);
                     std::printf("  [ChatStoch Tree OFF] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f)\n",
                                 r_toff.tok_s, r_toff.accept_rate, r_toff.avg_emitted, r_toff.avg_draft_k);
                     std::printf("  [ChatStoch Tree ON ] %.2f tok/s | accept=%.1f%% | %.2f tok/rnd (avgK=%.2f b2=%llu)\n",
                                 r_ton.tok_s, r_ton.accept_rate, r_ton.avg_emitted, r_ton.avg_draft_k,
                                 static_cast<unsigned long long>(r_ton.tree_b2_hits));
+
+                    model.set_tree_spec_enabled(r_ton.tok_s >= r_toff.tok_s);
 
                     // Strike E5.1: Worker spin-wait A/B (0 / 600 / 2000 us)
                     auto sp_sc = final_sc;
@@ -1682,11 +1924,11 @@ int main(int argc, char** argv) {
                     const uint32_t spin_cands[3] = { 0u, 600u, 2000u };
                     uint32_t best_spin = spin_us;
                     double   best_spin_tps = 0.0;
-                    std::printf("  [Spin A/B (80t greedy)]");
+                    std::printf("  [Spin A/B (greedy)]\n");
                     for (uint32_t su : spin_cands) {
                         model.set_pool_spin_us(su);
-                        const auto rs = run_generation(model, tokenizer, bench_prompt, greedy, bench_k, 80u, false);
-                        std::printf(" %uus=%.2f", su, rs.tok_s);
+                        const auto rs = measure("spin", bench_prompt, greedy, bench_k, 80u);
+
                         if (rs.tok_s > best_spin_tps) {
                             best_spin_tps = rs.tok_s;
                             best_spin     = su;
@@ -1694,10 +1936,11 @@ int main(int argc, char** argv) {
                     }
                     model.set_pool_spin_us(spin_explicit ? spin_us : best_spin);
                     model.set_spec_config(final_sc);
-                    std::printf(" -> active=%uus%s\n", model.pool_spin_us(), spin_explicit ? " (CLI)" : "");
+                    std::printf("  [Spin] active=%uus%s\n", model.pool_spin_us(), spin_explicit ? " (CLI)" : "");
                 }
             }
 
+            if (run_bench) model.seed_sampling(bench_seed);
             std::printf("\n[Engine] Interactive chat ready | drafter=%s | %s K<=%u | ctx=%u | spin=%uus | hot=%u%s | type /help for commands\n",
                         use_dflash2 ? "DFlash2" : "MTP",
                         model.spec_config().use_reflex_bandit ? "ReflexBandit" : "Adapt+Suf",

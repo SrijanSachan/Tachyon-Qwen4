@@ -671,6 +671,11 @@ void Qwen4Model::set_kv_format(bool use_k8v4, uint32_t hot_max_mib, uint32_t hot
 }
 
 void Qwen4Model::reset_state() {
+    if (adaptive_) {
+        update_adaptive_cache(true);
+        adaptive_->scores.fill(0);
+        adaptive_stats_ = {};
+    }
     if (snap_stream_ && snap_in_flight_) {
         check_cuda_m(cudaStreamSynchronize(snap_stream_), "sync snap_stream reset");
         snap_in_flight_ = false;
@@ -1025,6 +1030,11 @@ ForwardStats Qwen4Model::forward_token(int32_t token_id, uint32_t pos, const Sam
             l, lw.moe_exps, d_branch_in_, d_topk_idx_, d_topk_wt_,
             d_gpu_moe_out_, d_branch_out_, stream_, gpu_moe_fn
         );
+        if (diagnostic_trace_) {
+            const auto& buf = moe_.staging();
+            diagnostic_trace_->push_back({{buf.h_hidden_in, buf.h_hidden_in + H},
+                                          {buf.h_router_indices, buf.h_router_indices + cfg_.top_k}});
+        }
         total_hot  += ds.hot_gpu_experts;
         total_cold += ds.cold_cpu_experts;
 
@@ -1085,8 +1095,147 @@ ForwardStats Qwen4Model::forward_token(int32_t token_id, uint32_t pos, const Sam
 // Phase 4B: Layer-40 MTP Forward Pass (100% GPU-Resident, Zero CPU Sync)
 // ============================================================================
 
+void Qwen4Model::set_adaptive_cache(bool enable, bool phase4_control) {
+    if (adaptive_requested_ == enable && phase4_control_ == phase4_control) return;
+    phase4_control_ = phase4_control;
+    if (adaptive_) update_adaptive_cache(true);
+    adaptive_.reset();
+    adaptive_stats_ = {};
+    adaptive_requested_ = enable;
+    if (enable) init_adaptive_cache();
+}
+
+void Qwen4Model::init_adaptive_cache() {
+    if (!static_hot_expert_count() || cfg_.top_k != 8 || cfg_.num_layers != kHotLayerLimit) return;
+    auto state = std::make_unique<AdaptiveCache>();
+    for (uint32_t l = 0; l < kHotLayerLimit; ++l) {
+        const bool iq4 = l >= kHotIq3sLayers;
+        const uint32_t capacity = iq4 ? static_hot_iq4xs_count_ : static_hot_count_;
+        for (uint32_t e = 0; e < 256; ++e) {
+            const int32_t slot = static_hot_slot_[l][e];
+            state->original_hot[l * 256 + e] = slot >= 0;
+            if (slot < 0 || uint32_t(slot) < capacity - capacity / 5) continue;
+            const uint32_t key = l * 256 + e;
+            state->slots[iq4].push_back({uint32_t(slot), key, key});
+        }
+    }
+    if (state->slots[0].empty() && state->slots[1].empty()) return;
+    std::printf("[Adaptive] movable IQ3_S=%zu IQ4_XS=%zu schedule=%s\n",
+                state->slots[0].size(), state->slots[1].size(), phase4_control_ ? "32" : "32 through 128 then every 128");
+    adaptive_ = std::move(state);
+}
+
+uint32_t Qwen4Model::cache_window(uint32_t pos) const noexcept {
+    if (!adaptive_) return kMaxVerifyBatch;
+    // Absolute positions keep placement invariant to draft width and prefill splits.
+    // Fill the movable slots early, then amortize uploads and clipped drafts.
+    // Four initial upload budgets can populate the full movable tail.
+    const uint32_t period = phase4_control_ || pos < AdaptiveCache::steady
+        ? AdaptiveCache::initial : AdaptiveCache::steady;
+    return period - pos % period;
+}
+
+// Route rows are provisional until verification and rollback finish. The
+// accepted path is either [0,1,...] or [0,branch_b_idx,branch_b_idx+1].
+void Qwen4Model::commit_routes(uint32_t start, uint32_t count, uint32_t alternate) {
+    if (!adaptive_) return;
+    if (count > cache_window(start) || count > kMaxVerifyBatch ||
+        (alternate && alternate + count - 1 > kMaxVerifyBatch))
+        throw std::logic_error("adaptive cache boundary crossed");
+    for (uint32_t l = 0; l < kHotLayerLimit; ++l) {
+        for (uint32_t t = 0; t < count; ++t) {
+            const uint32_t row = alternate && t ? alternate + t - 1 : t;
+            for (int32_t e : adaptive_->routes[l][row]) {
+                if (uint32_t(e) >= 256) continue;
+                ++adaptive_->scores[l * 256 + e];
+                ++adaptive_stats_.routes;
+                adaptive_stats_.hits += static_hot_slot_[l][e] >= 0;
+                adaptive_stats_.original_hits += adaptive_->original_hot[l * 256 + e];
+            }
+        }
+    }
+    if (count == cache_window(start)) update_adaptive_cache(false);
+}
+
+void Qwen4Model::update_adaptive_cache(bool restore) {
+    auto& state = *adaptive_;
+    const auto begin = std::chrono::steady_clock::now();
+    bool changed = false;
+    for (int group = 0; group < 2; ++group) {
+        auto& slots = state.slots[group];
+        if (slots.empty()) continue;
+        const size_t gate = group ? static_hot_iq4xs_gate_b_ : static_hot_gate_bytes_;
+        const size_t up = group ? static_hot_iq4xs_up_b_ : static_hot_up_bytes_;
+        const size_t down = group ? static_hot_iq4xs_down_b_ : static_hot_down_bytes_;
+        auto load = [&](AdaptiveCache::Slot& slot, uint32_t key) {
+            const auto& me = layers_[key / 256].moe_exps;
+            const auto copy = [&](uint8_t* dst, const TensorDescriptor* src, size_t bytes) {
+                check_cuda_m(cudaMemcpyAsync(dst + slot.index * bytes,
+                    static_cast<const uint8_t*>(src->data) + (key % 256) * bytes,
+                    bytes, cudaMemcpyHostToDevice, stream_), "adaptive expert upload");
+            };
+            copy(group ? d_static_hot_iq4xs_gate_ : d_static_hot_gate_, me.gate_exps, gate);
+            copy(group ? d_static_hot_iq4xs_up_ : d_static_hot_up_, me.up_exps, up);
+            copy(group ? d_static_hot_iq4xs_down_ : d_static_hot_down_, me.down_exps, down);
+            slot.key = key;
+            changed = true;
+            if (!restore) {
+                ++adaptive_stats_.swaps;
+                adaptive_stats_.bytes += gate + up + down;
+            }
+        };
+        if (restore) {
+            // An original expert can now occupy another movable slot.
+            // Invalidate the whole tail before restoring individual entries.
+            for (const auto& slot : slots) static_hot_slot_[slot.key / 256][slot.key % 256] = -1;
+            for (auto& slot : slots) if (slot.key != slot.original) load(slot, slot.original);
+        } else {
+            const uint32_t first = group ? kHotIq3sLayers : 0;
+            const uint32_t last = group ? kHotLayerLimit : kHotIq3sLayers;
+            std::vector<uint32_t> candidates;
+            for (uint32_t l = first; l < last; ++l)
+                for (uint32_t e = 0; e < 256; ++e)
+                    if (static_hot_slot_[l][e] < 0 && state.scores[l * 256 + e] >= 3)
+                        candidates.push_back(l * 256 + e);
+            // Bound uploads to 24 MiB of IQ3_S and 8 MiB of IQ4_XS per window.
+            const size_t budget = (group ? 8u : 24u) * 1024u * 1024u;
+            const size_t n = std::min({slots.size(), candidates.size(), budget / (gate + up + down)});
+            auto hotter = [&](uint32_t a, uint32_t b) {
+                return state.scores[a] != state.scores[b] ? state.scores[a] > state.scores[b] : a < b;
+            };
+            std::partial_sort(candidates.begin(), candidates.begin() + n, candidates.end(), hotter);
+            std::partial_sort(slots.begin(), slots.begin() + n, slots.end(),
+                [&](const auto& a, const auto& b) { return hotter(b.key, a.key); });
+            for (size_t i = 0; i < n; ++i) {
+                auto& victim = slots[i];
+                if (state.scores[candidates[i]] < state.scores[victim.key] + 3) break;
+                static_hot_slot_[victim.key / 256][victim.key % 256] = -1;
+                load(victim, candidates[i]);
+            }
+        }
+        for (const auto& slot : slots) static_hot_slot_[slot.key / 256][slot.key % 256] = int32_t(slot.index);
+    }
+    if (changed) {
+        // Graphs read these same addresses on stream_. Publish only after
+        // all three weight planes and finish before reusing the host map.
+        check_cuda_m(cudaMemcpyAsync(d_static_hot_slot_, static_hot_slot_.data(), sizeof(static_hot_slot_),
+                                    cudaMemcpyHostToDevice, stream_), "adaptive slot map");
+        check_cuda_m(cudaStreamSynchronize(stream_), "adaptive cache commit");
+    }
+    if (!restore) {
+        size_t free = 0, total = 0;
+        check_cuda_m(cudaMemGetInfo(&free, &total), "adaptive VRAM telemetry");
+        adaptive_stats_.min_free_mib = std::min(adaptive_stats_.min_free_mib, free / (1024 * 1024));
+        for (auto& score : state.scores) score >>= 1;
+        adaptive_stats_.update_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - begin).count();
+    }
+}
+
 void Qwen4Model::clear_static_hot_cache() {
-    if (static_hot_count_ > 0u) {
+    adaptive_.reset();
+    adaptive_stats_ = {};
+    if (static_hot_expert_count() > 0u) {
         destroy_cuda_graphs();
     }
     free_dev(d_static_hot_slot_);
@@ -1338,6 +1487,7 @@ uint32_t Qwen4Model::build_static_iq3s_hot_cache(uint32_t max_budget_mib, uint32
     const double free_gib = static_cast<double>(after_free) / (1024.0 * 1024.0 * 1024.0);
     std::printf("[HotCache] Static blk.0..39: %u experts (L0-23=%u IQ3_S + L24-39=%u IQ4_XS | %.1f MiB VRAM) | VRAM free: %.2f GiB\n",
                 n3 + n4, n3, n4, used_mib, free_gib);
+    if (adaptive_requested_) init_adaptive_cache();
     return n3 + n4;
 }
 
@@ -2123,88 +2273,131 @@ float Qwen4Model::self_test_k8v4_qsa() {
 
 Qwen4Model::Q8Dp4aSelfTestResult Qwen4Model::self_test_q8_dp4a_vs_fp32() {
     Q8Dp4aSelfTestResult out{};
-    if (layers_.empty() || !layers_[0].attn_qkv_gate || layers_[0].attn_qkv_gate->dtype != GGML_TYPE_Q8_0 || !d_batch_branch_in_q8_.qs || !d_batch_branch_in_q8_.d) {
-        return out;
-    }
-    const auto* w = layers_[0].attn_qkv_gate;
+    // Graph nodes capture both the precision and the launch dimensions.
+    destroy_cuda_graphs();
+    q8_dp4a_enabled_ = false;
+    gdn_plan_ = qsa_plan_ = {};
+    if (!d_batch_branch_in_q8_.qs || !d_batch_branch_in_q8_.d) return out;
     const uint32_t H = cfg_.hidden_dim;
-    const uint32_t O = 12288u;
-    const size_t   w_bytes = static_cast<size_t>(O) * (H / 32u) * 34u;
+    if (H % 32u) return out;
 
-    std::vector<float> hx(static_cast<size_t>(kMaxVerifyBatch) * H);
-    for (size_t i = 0; i < hx.size(); ++i) {
-        hx[i] = 0.08f * std::sin(static_cast<float>(i) * 0.071f) + 0.03f * std::cos(static_cast<float>(i) * 0.19f);
+    // Use the actual input for both kernels. The old HC call overwrote this
+    // vector with the previous self-test's scratch contents.
+    std::vector<float> hx(size_t(kMaxVerifyBatch) * H);
+    for (size_t i = 0; i < hx.size(); ++i)
+        hx[i] = 0.08f * std::sin(float(i) * 0.071f) + 0.03f * std::cos(float(i) * 0.19f);
+    check_cuda_m(cudaMemcpyAsync(d_batch_branch_in_, hx.data(), hx.size() * sizeof(float),
+                                 cudaMemcpyHostToDevice, stream_), "tune input");
+    struct Events {
+        cudaEvent_t begin{}, end{};
+        ~Events() { if (begin) cudaEventDestroy(begin); if (end) cudaEventDestroy(end); }
+    } events;
+    check_cuda_m(cudaEventCreate(&events.begin), "tune begin");
+    check_cuda_m(cudaEventCreate(&events.end), "tune end");
+
+    // Reuse the normal projection buffers. No device allocations per variant.
+    auto tune = [&](const LayerWeights& lw, Dp4aPlan& plan) {
+        const bool qsa = lw.is_qsa;
+        const char* group = qsa ? "QSA" : "GDN";
+        const uint32_t rows = qsa ? 8192u : 12288u;
+        const auto* w = qsa ? lw.attn_q : lw.attn_qkv_gate;
+        if (!w || w->dtype != GGML_TYPE_Q8_0) return;
+        constexpr uint32_t variants[] = {0, 2, 4, 8}; // zero is FP32
+        constexpr int trials = 5, repeats = 6;
+        double fp_sum = 0, dp_sum = 0;
+        bool valid = true;
+        std::vector<float> first;
+        for (uint32_t n = 1; n <= kMaxVerifyBatch; ++n) {
+            auto run = [&](uint32_t warps) {
+                if (warps) gpu_quantize_q8_1_batch(d_batch_branch_in_, d_batch_branch_in_q8_, H, n, stream_);
+                auto project = [&](const TensorDescriptor* weight, float* dst, uint32_t dim) {
+                    if (warps && weight->dtype == GGML_TYPE_Q8_0)
+                        gpu_matvec_q8_0_soa_dp4a_batch(weight->data, d_batch_branch_in_q8_, dst, H, dim, n, 1.f, false, stream_, warps);
+                    else
+                        gpu_matvec_batch(weight->data, weight->dtype, d_batch_branch_in_, dst, H, dim, n, 1.f, false, stream_);
+                };
+                project(w, d_batch_qkv_gate_, rows);
+                if (qsa) {
+                    project(lw.attn_k, d_batch_k_tmp_512_, 512);
+                    project(lw.attn_v, d_batch_v_tmp_512_, 512);
+                }
+            };
+            // Pack output by token to compare row zero across all batch widths.
+            auto read = [&]() {
+                const size_t stride = rows + (qsa ? 1024u : 0u);
+                std::vector<float> y(n * stride);
+                auto copy = [&](const float* src, size_t offset, size_t width) {
+                    check_cuda_m(cudaMemcpy2DAsync(y.data() + offset, stride * sizeof(float), src, width * sizeof(float),
+                                width * sizeof(float), n, cudaMemcpyDeviceToHost, stream_), "tune result");
+                };
+                copy(d_batch_qkv_gate_, 0, rows);
+                if (qsa) {
+                    copy(d_batch_k_tmp_512_, rows, 512);
+                    copy(d_batch_v_tmp_512_, rows + 512, 512);
+                }
+                check_cuda_m(cudaStreamSynchronize(stream_), "tune read");
+                return y;
+            };
+            run(0);
+            const auto ref = read();
+            run(4);
+            const auto dp = read();
+            if (n == 1) first = dp;
+            valid &= std::equal(first.begin(), first.end(), dp.begin());
+            for (auto warps : {2u, 8u}) {
+                run(warps);
+                valid &= read() == dp;
+            }
+            double err = 0, norm = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double diff = double(ref[i]) - dp[i];
+                err += diff * diff;
+                norm += double(ref[i]) * ref[i];
+            }
+            const float rel = norm > 0 ? float(std::sqrt(err / norm)) : 1.f;
+            valid &= std::isfinite(rel) && rel < 0.01f;
+            out.max_rel_err = std::max(out.max_rel_err, std::isfinite(rel) ? rel : 1.f);
+
+            // Rotate order to reduce clock ramp and thermal bias. Include the
+            // activation quantization launch once per projection group.
+            std::array<std::array<double, trials>, 4> us{};
+            for (int r = 0; r < trials; ++r) {
+                for (int k = 0; k < 4; ++k) {
+                    const int v = (r + k) % 4;
+                    check_cuda_m(cudaEventRecord(events.begin, stream_), "tune start");
+                    for (int it = 0; it < repeats; ++it) run(variants[v]);
+                    check_cuda_m(cudaEventRecord(events.end, stream_), "tune stop");
+                    check_cuda_m(cudaEventSynchronize(events.end), "tune sync");
+                    float ms = 0;
+                    check_cuda_m(cudaEventElapsedTime(&ms, events.begin, events.end), "tune time");
+                    us[v][r] = ms * 1000.0 / repeats;
+                }
+            }
+            for (auto& times : us) std::sort(times.begin(), times.end());
+            auto median = [&](int v) { return us[v][trials / 2]; };
+            int best = 2;
+            for (int v : {1, 3}) if (median(v) < median(best) * 0.99) best = v;
+            plan.warps[n - 1] = variants[best];
+            fp_sum += median(0);
+            dp_sum += median(best);
+            std::printf("[DP4A] %s N=%u us fp32=%.2f w2=%.2f w4=%.2f w8=%.2f best_w=%u rel=%.3g\n",
+                        group, n, median(0), median(1), median(2), median(3), variants[best], rel);
+        }
+        // A candidate's target distribution must not depend on how many
+        // siblings were drafted. Only launch geometry may vary with width.
+        plan.enabled = valid && dp_sum < 0.98 * fp_sum;
+        std::printf("[DP4A] %s parity=%s sum_us=%.1f/%.1f recommendation=%s\n",
+                    group, valid ? "PASS" : "FAIL", fp_sum, dp_sum, plan.enabled ? "dp4a" : "fp32");
+        if (!valid) out.max_rel_err = 1.f;
+    };
+    for (bool qsa : {false, true}) {
+        for (const auto& lw : layers_) {
+            if (lw.is_qsa != qsa) continue;
+            tune(lw, qsa ? qsa_plan_ : gdn_plan_);
+            break;
+        }
     }
-    check_cuda_m(cudaMemcpyAsync(d_batch_branch_in_, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream_), "st_dp4a H2D x");
-    gpu_hc_up_gated_mix_presilu_batch(
-        layers_[0].hc_attn_up->data, layers_[0].hc_attn_up->dtype,
-        d_batch_hc_norm_, d_batch_hc_down_260_, d_batch_branch_in_,
-        H, cfg_.hc_count, 260u, kMaxVerifyBatch, cfg_.arch.hc_mix_scale, stream_, d_batch_branch_in_q8_
-    );
-
-    float* d_y_fp32 = nullptr;
-    float* d_y_dp4a = nullptr;
-    alloc_dev(d_y_fp32, static_cast<size_t>(kMaxVerifyBatch) * O, "st_dp4a y_fp32");
-    alloc_dev(d_y_dp4a, static_cast<size_t>(kMaxVerifyBatch) * O, "st_dp4a y_dp4a");
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
-
-    const uint32_t ns[3] = { 1u, 4u, 6u };
-    std::vector<float> h_ref, h_got;
-    float max_rel = 0.0f;
-    for (int idx = 0; idx < 3; ++idx) {
-        const uint32_t N = ns[idx];
-        // Warmup
-        gpu_matvec_batch(w->data, GGML_TYPE_Q8_0, d_batch_branch_in_, d_y_fp32, H, O, N, 1.0f, false, stream_);
-        gpu_matvec_q8_0_soa_dp4a_batch(w->data, d_batch_branch_in_q8_, d_y_dp4a, H, O, N, 1.0f, false, stream_);
-        check_cuda_m(cudaStreamSynchronize(stream_), "st_dp4a warm");
-
-        // Parity check
-        h_ref.resize(static_cast<size_t>(N) * O);
-        h_got.resize(static_cast<size_t>(N) * O);
-        check_cuda_m(cudaMemcpy(h_ref.data(), d_y_fp32, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "st_dp4a ref");
-        check_cuda_m(cudaMemcpy(h_got.data(), d_y_dp4a, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "st_dp4a got");
-        double num = 0.0, den = 0.0;
-        for (size_t i = 0; i < h_ref.size(); ++i) {
-            const double d = static_cast<double>(h_got[i] - h_ref[i]);
-            num += d * d;
-            den += static_cast<double>(h_ref[i]) * static_cast<double>(h_ref[i]);
-        }
-        const float rel = (den > 1e-12) ? static_cast<float>(std::sqrt(num / den)) : 0.0f;
-        max_rel = std::max(max_rel, rel);
-
-        constexpr int kIters = 10;
-        float ms_fp = 0.0f, ms_dp = 0.0f;
-        cudaEventRecord(ev0, stream_);
-        for (int it = 0; it < kIters; ++it) {
-            gpu_matvec_batch(w->data, GGML_TYPE_Q8_0, d_batch_branch_in_, d_y_fp32, H, O, N, 1.0f, false, stream_);
-        }
-        cudaEventRecord(ev1, stream_);
-        cudaEventSynchronize(ev1);
-        cudaEventElapsedTime(&ms_fp, ev0, ev1);
-
-        cudaEventRecord(ev0, stream_);
-        for (int it = 0; it < kIters; ++it) {
-            gpu_matvec_q8_0_soa_dp4a_batch(w->data, d_batch_branch_in_q8_, d_y_dp4a, H, O, N, 1.0f, false, stream_);
-        }
-        cudaEventRecord(ev1, stream_);
-        cudaEventSynchronize(ev1);
-        cudaEventElapsedTime(&ms_dp, ev0, ev1);
-
-        out.fp32_us[idx]  = (ms_fp * 1000.0) / kIters;
-        out.dp4a_us[idx]  = (ms_dp * 1000.0) / kIters;
-        out.fp32_gbs[idx] = (static_cast<double>(w_bytes) / (out.fp32_us[idx] * 1e-6)) / 1e9;
-        out.dp4a_gbs[idx] = (static_cast<double>(w_bytes) / (out.dp4a_us[idx] * 1e-6)) / 1e9;
-    }
-
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
-    free_dev(d_y_fp32);
-    free_dev(d_y_dp4a);
-
-    out.max_rel_err  = max_rel;
-    out.auto_enabled = (max_rel < 1e-2f && out.dp4a_us[1] < out.fp32_us[1]);
+    out.auto_enabled = out.max_rel_err >= 0 && out.max_rel_err < 0.01f && (gdn_plan_.enabled || qsa_plan_.enabled);
     return out;
 }
 
@@ -2635,6 +2828,10 @@ void Qwen4Model::forward_verify_batch(
         }
 
         // --- 3A + 3B (Pre-MoE): Graph-captured per layer ---
+        const auto& plan = lw.is_qsa ? qsa_plan_ : gdn_plan_;
+        const uint32_t warps = q8_dp4a_enabled_ && plan.enabled && n_tokens > 0 && n_tokens <= kMaxVerifyBatch &&
+            lw.hc_attn_down_inject->dtype == GGML_TYPE_Q8_0 && lw.hc_attn_up->dtype == GGML_TYPE_Q8_0
+            ? plan.warps[n_tokens - 1] : 0u;
         auto emit_attn_hc = [&]() {
             if (use_graphs && l > 0 && l != ple_layer_idx_) {
                 gpu_hc_post_scatter_moe_batch(
@@ -2652,7 +2849,7 @@ void Qwen4Model::forward_verify_batch(
                 gpu_hc_up_gated_mix_presilu_batch(lw.hc_attn_up->data, lw.hc_attn_up->dtype,
                                                   d_batch_hc_norm_, d_batch_hc_down_260_, d_batch_branch_in_,
                                                   H, cfg_.hc_count, 260u, n_tokens, af.hc_mix_scale, stream_,
-                                                  q8_dp4a_enabled_ ? d_batch_branch_in_q8_ : Q8_1SoA{});
+                                                  warps ? d_batch_branch_in_q8_ : Q8_1SoA{});
             } else {
                 gpu_matvec_batch(lw.hc_attn_down_inject->data, lw.hc_attn_down_inject->dtype,
                                  d_batch_hc_norm_, d_batch_hc_down_260_, hc_dim, 260, n_tokens, af.hc_down_scale, false, stream_);
@@ -2687,8 +2884,7 @@ void Qwen4Model::forward_verify_batch(
                                        d_batch_hc_norm_, d_batch_hc_down_260_, hc_dim, 260u, n_tokens, af.hc_down_scale, stream_);
                 gpu_hc_up_gated_mix_presilu_batch(lw.hc_ffn_up->data, lw.hc_ffn_up->dtype,
                                                   d_batch_hc_norm_, d_batch_hc_down_260_, d_batch_branch_in_,
-                                                  H, cfg_.hc_count, 260u, n_tokens, af.hc_mix_scale, stream_,
-                                                  q8_dp4a_enabled_ ? d_batch_branch_in_q8_ : Q8_1SoA{});
+                                                  H, cfg_.hc_count, 260u, n_tokens, af.hc_mix_scale, stream_);
             } else {
                 gpu_matvec_batch(lw.hc_ffn_down_inject->data, lw.hc_ffn_down_inject->dtype,
                                  d_batch_hc_norm_, d_batch_hc_down_260_, hc_dim, 260, n_tokens, af.hc_down_scale, false, stream_);
@@ -2704,12 +2900,9 @@ void Qwen4Model::forward_verify_batch(
                 }
             }
 
-            if (q8_dp4a_enabled_ && lw.ffn_gate_inp->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
-                gpu_matvec_q8_0_soa_dp4a_batch(lw.ffn_gate_inp->data, d_batch_branch_in_q8_, d_batch_router_logits_, H, cfg_.num_experts, n_tokens, 1.0f, false, stream_);
-            } else {
-                gpu_matvec_batch(lw.ffn_gate_inp->data, lw.ffn_gate_inp->dtype,
-                                 d_batch_branch_in_, d_batch_router_logits_, H, cfg_.num_experts, n_tokens, 1.0f, false, stream_);
-            }
+            // Keep routing in FP32. Quantization here can change the expert set.
+            gpu_matvec_batch(lw.ffn_gate_inp->data, lw.ffn_gate_inp->dtype,
+                             d_batch_branch_in_, d_batch_router_logits_, H, cfg_.num_experts, n_tokens, 1.0f, false, stream_);
             gpu_router_topk_softmax_batch(
                 d_batch_router_logits_, cfg_.num_experts, cfg_.top_k, n_tokens,
                 d_batch_topk_idx_, d_batch_topk_wt_, af.moe_norm_topk, stream_
@@ -2724,18 +2917,18 @@ void Qwen4Model::forward_verify_batch(
         if (lw.is_qsa) {
             auto emit_qsa_full = [&]() {
                 emit_attn_hc();
-                if (q8_dp4a_enabled_ && lw.attn_q->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
-                    gpu_matvec_q8_0_soa_dp4a_batch(lw.attn_q->data, d_batch_branch_in_q8_, d_batch_qkv_gate_,  H, 8192, n_tokens, 1.0f, false, stream_);
+                if (warps && lw.attn_q->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
+                    gpu_matvec_q8_0_soa_dp4a_batch(lw.attn_q->data, d_batch_branch_in_q8_, d_batch_qkv_gate_,  H, 8192, n_tokens, 1.0f, false, stream_, warps);
                 } else {
                     gpu_matvec_batch(lw.attn_q->data, lw.attn_q->dtype, d_batch_branch_in_, d_batch_qkv_gate_,  H, 8192, n_tokens, 1.0f, false, stream_);
                 }
-                if (q8_dp4a_enabled_ && lw.attn_k->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
-                    gpu_matvec_q8_0_soa_dp4a_batch(lw.attn_k->data, d_batch_branch_in_q8_, d_batch_k_tmp_512_, H, 512,  n_tokens, 1.0f, false, stream_);
+                if (warps && lw.attn_k->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
+                    gpu_matvec_q8_0_soa_dp4a_batch(lw.attn_k->data, d_batch_branch_in_q8_, d_batch_k_tmp_512_, H, 512,  n_tokens, 1.0f, false, stream_, warps);
                 } else {
                     gpu_matvec_batch(lw.attn_k->data, lw.attn_k->dtype, d_batch_branch_in_, d_batch_k_tmp_512_, H, 512,  n_tokens, 1.0f, false, stream_);
                 }
-                if (q8_dp4a_enabled_ && lw.attn_v->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
-                    gpu_matvec_q8_0_soa_dp4a_batch(lw.attn_v->data, d_batch_branch_in_q8_, d_batch_v_tmp_512_, H, 512,  n_tokens, 1.0f, false, stream_);
+                if (warps && lw.attn_v->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
+                    gpu_matvec_q8_0_soa_dp4a_batch(lw.attn_v->data, d_batch_branch_in_q8_, d_batch_v_tmp_512_, H, 512,  n_tokens, 1.0f, false, stream_, warps);
                 } else {
                     gpu_matvec_batch(lw.attn_v->data, lw.attn_v->dtype, d_batch_branch_in_, d_batch_v_tmp_512_, H, 512,  n_tokens, 1.0f, false, stream_);
                 }
@@ -2775,8 +2968,8 @@ void Qwen4Model::forward_verify_batch(
         } else {
             auto emit_gdn_full = [&]() {
                 emit_attn_hc();
-                if (q8_dp4a_enabled_ && lw.attn_qkv_gate->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
-                    gpu_matvec_q8_0_soa_dp4a_batch(lw.attn_qkv_gate->data, d_batch_branch_in_q8_, d_batch_qkv_gate_, H, 12288, n_tokens, 1.0f, false, stream_);
+                if (warps && lw.attn_qkv_gate->dtype == GGML_TYPE_Q8_0 && d_batch_branch_in_q8_.qs) {
+                    gpu_matvec_q8_0_soa_dp4a_batch(lw.attn_qkv_gate->data, d_batch_branch_in_q8_, d_batch_qkv_gate_, H, 12288, n_tokens, 1.0f, false, stream_, warps);
                 } else {
                     gpu_matvec_batch(lw.attn_qkv_gate->data, lw.attn_qkv_gate->dtype, d_batch_branch_in_, d_batch_qkv_gate_, H, 12288, n_tokens, 1.0f, false, stream_);
                 }
@@ -2895,6 +3088,10 @@ void Qwen4Model::forward_verify_batch(
 
         const auto ts0 = std::chrono::steady_clock::now();
         check_cuda_m(cudaEventSynchronize(batch_stage_event_), "sync batch_stage");
+        if (diagnostic_trace_) {
+            diagnostic_trace_->push_back({{h_batch_hidden_in_, h_batch_hidden_in_ + H},
+                                          {h_batch_topk_idx_, h_batch_topk_idx_ + cfg_.top_k}});
+        }
         const auto ts1 = std::chrono::steady_clock::now();
         const double stage_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
         if (out_stage_wait_ms) {
@@ -2917,6 +3114,8 @@ void Qwen4Model::forward_verify_batch(
         int32_t local_idx[kMaxVerifyBatch * 8];
         std::memcpy(local_idx, h_batch_topk_idx_, static_cast<size_t>(n_ev) * sizeof(int32_t));
 
+        if (adaptive_ && l < kHotLayerLimit)
+            std::memcpy(adaptive_->routes[l], local_idx, n_ev * sizeof(int32_t));
         const bool use_static_hot = ((l < kHotIq3sLayers && static_hot_count_ > 0u) ||
                                      (l >= kHotIq3sLayers && l < kHotLayerLimit && static_hot_iq4xs_count_ > 0u));
         if (l < kHotLayerLimit) {
@@ -3140,6 +3339,73 @@ void Qwen4Model::forward_verify_batch(
     }
 }
 
+// Replay a common prefix, changing only the final step or the preceding state.
+void Qwen4Model::diagnose_greedy_prefix(const std::vector<int32_t>& prompt, const std::vector<int32_t>& prefix,
+                                        int32_t legacy_id, int32_t verifier_id) {
+    if (prefix.empty()) throw std::invalid_argument("replay needs a nonempty prefix");
+    struct ResetTrace {
+        std::vector<RouteTrace>*& active;
+        ~ResetTrace() { active = nullptr; }
+    } guard{diagnostic_trace_};
+    SamplerParams greedy{};
+    greedy.temperature = 0;
+    for (bool batch_history : {false, true}) {
+        std::vector<RouteTrace> traces[2];
+        for (bool batch_last : {false, true}) {
+            uint32_t pos = 0;
+            if (batch_history) {
+                prefill_with_mtp(prompt, greedy, pos);
+            } else {
+                reset_state();
+                for (auto id : prompt) forward_token(id, pos++, greedy);
+            }
+            for (size_t t = 0; t < prefix.size(); ++t) {
+                const bool last = t + 1 == prefix.size();
+                if (last) diagnostic_trace_ = &traces[batch_last];
+                if (last ? batch_last : batch_history)
+                    greedy_verifier_step(prefix[t], pos++);
+                else
+                    forward_token(prefix[t], pos++, greedy);
+            }
+            diagnostic_trace_ = nullptr;
+            const float* logits = batch_last ? d_batch_logits_ : d_logits_;
+            std::vector<float> scores(cfg_.vocab_size);
+            check_cuda_m(cudaMemcpyAsync(scores.data(), logits, scores.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_), "diagnostic logits");
+            check_cuda_m(cudaStreamSynchronize(stream_), "sync diagnostic");
+            const auto best = std::max_element(scores.begin(), scores.end());
+            std::printf("  [Replay history=%s last=%s] top=%d logits[%d]=%.6f logits[%d]=%.6f\n",
+                        batch_history ? "verifier" : "legacy", batch_last ? "verifier" : "legacy",
+                        int(best - scores.begin()), legacy_id, scores.at(legacy_id), verifier_id, scores.at(verifier_id));
+        }
+        bool first_delta = true, first_route = true, first_large = true;
+        for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+            auto& a = traces[0].at(l);
+            auto& b = traces[1].at(l);
+            float delta = 0;
+            for (size_t i = 0; i < a.hidden.size(); ++i)
+                delta = std::max(delta, std::abs(a.hidden[i] - b.hidden[i]));
+            std::sort(a.ids.begin(), a.ids.end());
+            std::sort(b.ids.begin(), b.ids.end());
+            if ((first_delta && delta > 0) || (first_large && delta > 1e-4f) || (first_route && a.ids != b.ids))
+                std::printf("  [MoE input] layer=%u max_abs=%.8g expert_set=%s\n", l, delta, a.ids == b.ids ? "same" : "changed");
+            first_delta &= delta == 0;
+            first_large &= delta <= 1e-4f;
+            first_route &= a.ids == b.ids;
+        }
+    }
+    reset_state();
+}
+
+int32_t Qwen4Model::greedy_verifier_step(int32_t token, uint32_t pos) {
+    uint32_t unique = 0, total = 0;
+    forward_verify_batch(&token, 1u, pos, false, LogitMode::All, unique, total);
+    int32_t result;
+    check_cuda_m(cudaMemcpyAsync(&result, d_batch_argmax_, sizeof(result), cudaMemcpyDeviceToHost, stream_), "verifier argmax");
+    check_cuda_m(cudaStreamSynchronize(stream_), "sync verifier argmax");
+    commit_routes(pos, 1);
+    return result;
+}
+
 int32_t Qwen4Model::prefill_with_mtp(
     const std::vector<int32_t>& prompt_ids,
     const SamplerParams&        sampler,
@@ -3170,7 +3436,8 @@ int32_t Qwen4Model::prefill_with_mtp(
         uint32_t dummy_u = 0, dummy_t = 0;
 
         for (size_t start = 0; start < prompt_ids.size(); ) {
-            const uint32_t n       = static_cast<uint32_t>(std::min<size_t>(kMaxVerifyBatch, prompt_ids.size() - start));
+            const auto width = std::min(kMaxVerifyBatch, cache_window(static_cast<uint32_t>(start)));
+            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(width, prompt_ids.size() - start));
             const bool     is_last = (start + n == prompt_ids.size());
 
             forward_verify_batch(
@@ -3179,6 +3446,7 @@ int32_t Qwen4Model::prefill_with_mtp(
                 dummy_u, dummy_t
             );
 
+            commit_routes(static_cast<uint32_t>(start), n);
             if (dflash2_ready_) {
                 dflash2_->ingest_context_taps(d_dflash2_taps_, n, static_cast<uint32_t>(start), stream_);
             } else {
@@ -3256,9 +3524,10 @@ int32_t Qwen4Model::continue_prefill_with_mtp(
         uint32_t dummy_u = 0, dummy_t = 0;
 
         for (size_t start = 0; start < delta_ids.size(); ) {
-            const uint32_t n       = static_cast<uint32_t>(std::min<size_t>(kMaxVerifyBatch, delta_ids.size() - start));
-            const bool     is_last = (start + n == delta_ids.size());
             const uint32_t cur_pos = base_pos + static_cast<uint32_t>(start);
+            const auto width = std::min(kMaxVerifyBatch, cache_window(cur_pos));
+            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(width, delta_ids.size() - start));
+            const bool is_last = (start + n == delta_ids.size());
 
             forward_verify_batch(
                 delta_ids.data() + start, n, cur_pos,
@@ -3266,6 +3535,7 @@ int32_t Qwen4Model::continue_prefill_with_mtp(
                 dummy_u, dummy_t
             );
 
+            commit_routes(cur_pos, n);
             if (dflash2_ready_) {
                 dflash2_->ingest_context_taps(d_dflash2_taps_, n, cur_pos, stream_);
             } else {
@@ -3477,6 +3747,39 @@ void ReflexBandit::observe(uint32_t k_offered, uint32_t accepted, uint32_t emitt
     }
 }
 
+// Hold the input tokens fixed so draft acceptance cannot skew the comparison.
+// Each timed call starts with empty recurrent state and a warm PLE cache.
+bool Qwen4Model::benchmark_verify_widths(const std::vector<int32_t>& ids, uint32_t runs) {
+    const uint32_t width = dflash2_ready_ ? kMaxVerifyBatch : 4u;
+    if (ids.size() < width || !runs) throw std::invalid_argument("invalid fixed-input benchmark");
+    std::array<int32_t, kMaxVerifyBatch> serial{}, got{};
+    reset_state();
+    for (uint32_t i = 0; i < width; ++i) serial[i] = greedy_verifier_step(ids[i], i);
+    bool ok = true;
+    for (uint32_t n = 1; n <= width; ++n) {
+        std::vector<double> times;
+        bool match = true;
+        for (uint32_t r = 0; r <= runs; ++r) {
+            reset_state();
+            check_cuda_m(cudaStreamSynchronize(stream_), "fixed-input reset");
+            uint32_t unique = 0, total = 0;
+            const auto start = std::chrono::steady_clock::now();
+            forward_verify_batch(ids.data(), n, 0, true, LogitMode::All, unique, total);
+            check_cuda_m(cudaStreamSynchronize(stream_), "fixed-input verify");
+            const auto stop = std::chrono::steady_clock::now();
+            if (r) times.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
+            check_cuda_m(cudaMemcpy(got.data(), d_batch_argmax_, n * sizeof(int32_t), cudaMemcpyDeviceToHost), "fixed-input ids");
+            match &= std::equal(got.begin(), got.begin() + n, serial.begin());
+        }
+        std::sort(times.begin(), times.end());
+        std::printf("[Fixed] dp4a=%d N=%u median_ms=%.3f serial_parity=%s\n",
+                    q8_dp4a_enabled_, n, times[runs / 2], match ? "PASS" : "FAIL");
+        ok &= match;
+    }
+    reset_state();
+    return ok;
+}
+
 VerifyCostProfile Qwen4Model::calibrate_verify_cost() {
     reset_state();
     constexpr uint32_t kSeedLen = 4u;
@@ -3621,7 +3924,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         return res;
     }
 
-    const uint32_t max_k      = std::min<uint32_t>(draft_k, kMaxDraftK);
+    const uint32_t max_k = std::min({draft_k, kMaxDraftK, cache_window(pos_inout) - 1u});
     const uint32_t start_pos  = pos_inout;
     const uint32_t hc_dim     = cfg_.hc_count * cfg_.hidden_dim;
     const bool     stochastic = (sampler.temperature > 0.0f);
@@ -3638,8 +3941,14 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     uint32_t bandit_arm  = 0;
     bool     used_suffix = false;
 
+    const bool score_prefixes = adaptive_ && !phase4_control_ && !stochastic &&
+                                spec_cfg_.adaptive_k && !spec_cfg_.use_reflex_bandit &&
+                                dflash2_ready_ && d_draft_vocab_ids_;
     if (spec_cfg_.use_suffix_draft) {
-        const uint32_t s_hit = suffix_matcher_.propose(verify_tokens.data() + 1, max_k);
+        // Short repeated fragments can displace an entire learned draft with
+        // only one or two copied tokens, especially in structured output.
+        const uint32_t s_hit = suffix_matcher_.propose(verify_tokens.data() + 1, max_k,
+                                                       score_prefixes ? 8u : 3u);
         if (s_hit > 0) {
             K           = s_hit;
             used_suffix = true;
@@ -3651,7 +3960,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
         }
     }
 
-    const bool use_bandit = spec_cfg_.use_reflex_bandit && !used_suffix;
+    const bool use_bandit = spec_cfg_.use_reflex_bandit && !used_suffix && max_k > 0;
     if (!used_suffix) {
         const uint32_t k_cap = use_bandit
             ? reflex_bandit_.select_k_cap(max_k, verify_cost_)
@@ -3745,8 +4054,28 @@ SpecStepResult Qwen4Model::speculative_decode_step(
                     res.draft_lm_ms  = draft_gpu_ms * 0.35;
                 }
 
+                // All slots are available after a single DFlash2 block. Estimate
+                // the yield of every prefix, including the guaranteed target row.
+                // Greedy matching is less uncertain than sampling from the draft.
+                uint32_t limit = k_cap;
+                if (score_prefixes) {
+                    float reach = 1.f, yield = 1.f, best = 0.f;
+                    for (uint32_t w = 1; w <= k_cap; ++w) {
+                        const float p = std::clamp(slot_probs[w - 1], 0.f, 1.f);
+                        // Temper the independence assumption without making a
+                        // low-confidence numeric continuation look reliable.
+                        reach *= 0.5f * (p + std::sqrt(p));
+                        yield += reach;
+                        const float cost = verify_cost_.c_w[w + 1] + verify_cost_.draft_delta;
+                        const float rate = yield / std::max(1.f, cost);
+                        if (rate > best) {
+                            best = rate;
+                            limit = w;
+                        }
+                    }
+                }
                 float cum_conf = 1.0f;
-                for (uint32_t k = 0u; k < k_cap; ++k) {
+                for (uint32_t k = 0u; k < limit; ++k) {
                     verify_tokens[k + 1] = draft_toks[k];
                     if (stochastic) {
                         draft_dists[k].clear();
@@ -3759,7 +4088,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
                         }
                     }
                     K = k + 1u;
-                    if (K < k_cap) {
+                    if (!score_prefixes && K < k_cap) {
                         const float step_conf = slot_probs[k];
                         cum_conf *= step_conf;
                         if (use_bandit || spec_cfg_.adaptive_k) {
@@ -3853,7 +4182,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
                     use_tree     = true;
 
                     // Optional 2-token Branch B when K <= 3 and conditioned p(b2|b1) beats marginal cost
-                    if (K <= 3u && K + 3u <= kMaxVerifyBatch && dflash2_->header().selector_rank > 0u) {
+                    if (max_k >= 2 && K <= 3u && K + 3u <= kMaxVerifyBatch && dflash2_->header().selector_rank > 0u) {
                         int32_t  b2_tok   = -1;
                         float    b2_prob  = 0.0f;
                         float    q_b2_16[16]{};
@@ -4168,6 +4497,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
     for (int32_t tok : res.emitted_tokens) {
         register_draft_context_token(tok);
     }
+    commit_routes(start_pos, accepted + 1u, branch_b_accepted ? branch_b_idx : 0u);
     pos_inout = start_pos + accepted + 1;
 
     const auto t_end = std::chrono::steady_clock::now();

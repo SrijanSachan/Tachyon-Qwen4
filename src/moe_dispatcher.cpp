@@ -32,7 +32,7 @@ struct BlockQ8K {
 #pragma pack(pop)
 static_assert(sizeof(BlockQ8K) == 292, "BlockQ8K layout mismatch");
 
-alignas(64) uint32_t g_cpu_iq3s_grid[512]{};
+alignas(64) uint32_t g_cpu_iq3s_grid[256]{};
 float                g_cpu_iq3s_d_mul = 1.0f;
 std::once_flag       g_cpu_iq3s_once;
 
@@ -73,7 +73,9 @@ void init_cpu_iq3s_grid() {
                 const uint32_t v = static_cast<uint32_t>(std::lround(out[c] / g_cpu_iq3s_d_mul)) & 0xFFu;
                 packed |= (v << (c * 8));
             }
-            g_cpu_iq3s_grid[idx] = packed;
+            if (packed & 0xf0f0f0f0u) throw std::runtime_error("IQ3_S grid exceeds four bits");
+            if (idx < 256) g_cpu_iq3s_grid[idx] = packed;
+            else g_cpu_iq3s_grid[idx - 256] |= packed << 4;
         }
     });
 }
@@ -101,6 +103,38 @@ inline void get_scale_min_k4_cpu(int j, const uint8_t* q, uint8_t& d, uint8_t& m
         d = (q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4);
         m = (q[j + 4] >> 4)    | ((q[j]     >> 6) << 4);
     }
+}
+
+// Each of the eight low bytes selects a pair of four-element grid points.
+// The high bits choose the low or high nibble in each byte of that lane.
+__forceinline __m256i iq3s_decode_grid(const uint8_t* low, uint8_t high) noexcept {
+    const auto* g = g_cpu_iq3s_grid;
+    const __m256i pair = _mm256_setr_epi32(
+        g[low[0]], g[low[1]], g[low[2]], g[low[3]],
+        g[low[4]], g[low[5]], g[low[6]], g[low[7]]);
+    // Expand each selector byte into eight 0/4 shifts (2 KiB lookup table).
+    alignas(64) static constexpr auto shifts = [] {
+        std::array<std::array<uint8_t, 8>, 256> table{};
+        for (unsigned i = 0; i < 256; ++i)
+            for (unsigned lane = 0; lane < 8; ++lane)
+                table[i][lane] = ((i >> lane) & 1u) * 4u;
+        return table;
+    }();
+    const auto shift8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(shifts[high].data()));
+    const __m256i values = _mm256_srlv_epi32(pair, _mm256_cvtepu8_epi32(shift8));
+    return _mm256_and_si256(values, _mm256_set1_epi8(15));
+}
+
+__forceinline __m256i iq3s_scale(const uint8_t* scales, int s) noexcept {
+    alignas(64) static constexpr auto table = [] {
+        std::array<std::array<int16_t, 2>, 256> values{};
+        for (unsigned i = 0; i < 256; ++i) {
+            values[i][0] = 1 + 2 * (i & 15);
+            values[i][1] = 1 + 2 * (i >> 4);
+        }
+        return values;
+    }();
+    return _mm256_set1_epi16(table[scales[s >> 1]][s & 1]);
 }
 
 template <int M>
@@ -142,21 +176,9 @@ inline void vec_dot_iq3_s_q8_K_reg(
         __m256i a5 = _mm256_setzero_si256();
 
         for (int s = 0; s < 8; ++s) {
-            const uint8_t sc_byte = scales[s >> 1];
-            const uint8_t sc_nib  = (s & 1) ? (sc_byte >> 4) : (sc_byte & 0x0Fu);
-            const __m256i vsc16   = _mm256_set1_epi16(static_cast<int16_t>(1 + 2 * static_cast<int>(sc_nib)));
+            const __m256i vsc16 = iq3s_scale(scales, s);
             const uint8_t* qs_s   = qs + s * 8;
-            const uint32_t qh_s   = qh[s];
-            const __m256i q3_u8   = _mm256_set_epi32(
-                static_cast<int>(g_cpu_iq3s_grid[qs_s[7] | ((qh_s & 0x80u) << 1)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s[6] | ((qh_s & 0x40u) << 2)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s[5] | ((qh_s & 0x20u) << 3)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s[4] | ((qh_s & 0x10u) << 4)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s[3] | ((qh_s & 0x08u) << 5)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s[2] | ((qh_s & 0x04u) << 6)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s[1] | ((qh_s & 0x02u) << 7)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs_s[0] | ((qh_s & 0x01u) << 8)])
-            );
+            const __m256i q3_u8 = iq3s_decode_grid(qs_s, qh[s]);
 
             uint32_t s32;
             std::memcpy(&s32, signs + s * 4, sizeof(uint32_t));
@@ -370,8 +392,8 @@ inline void vec_dot_q4_K_q8_K_reg(
     if constexpr (M >= 4) out[3] = hsum256_ps(sum3) - min3;
 }
 
-// System 2B: 2-row-unrolled register-pinned IQ3_S kernel for m == 1 (13 YMM regs, zero spills).
-// Shares y0[b].qs loads across 2 rows and eliminates ggml's MSVC IQ3_S bottleneck on blk.0..23.
+// Keep the paired-row caller but finish one row before decoding the next.
+// This shortens live ranges for the packed grid and shares the M=1..6 decoder.
 inline void vec_dot_iq3_s_q8_K_m1_2rows(
     const uint8_t* __restrict w_row0,
     const uint8_t* __restrict w_row1,
@@ -380,82 +402,8 @@ inline void vec_dot_iq3_s_q8_K_m1_2rows(
     float& out0,
     float& out1
 ) noexcept {
-    const __m256i kSignShuf = _mm256_setr_epi8(
-        0, 0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1, 1,
-        2, 2, 2, 2, 2, 2, 2, 2,  3, 3, 3, 3, 3, 3, 3, 3
-    );
-    const __m256i kBitMask = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ULL));
-    const __m256i kOnes    = _mm256_set1_epi8(1);
-
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
-
-    for (int b = 0; b < n_blocks; ++b) {
-        const uint8_t* blk0 = w_row0 + static_cast<size_t>(b) * 110;
-        const uint8_t* blk1 = w_row1 + static_cast<size_t>(b) * 110;
-        const float    yd   = y0[b].d;
-        const float    db0  = fp16_to_fp32_f16c(blk0) * g_cpu_iq3s_d_mul * yd;
-        const float    db1  = fp16_to_fp32_f16c(blk1) * g_cpu_iq3s_d_mul * yd;
-
-        const uint8_t* qs0 = blk0 + 2;  const uint8_t* qh0 = blk0 + 66; const uint8_t* sg0 = blk0 + 74; const uint8_t* sc0 = blk0 + 106;
-        const uint8_t* qs1 = blk1 + 2;  const uint8_t* qh1 = blk1 + 66; const uint8_t* sg1 = blk1 + 74; const uint8_t* sc1 = blk1 + 106;
-
-        __m256i a0 = _mm256_setzero_si256();
-        __m256i a1 = _mm256_setzero_si256();
-
-        for (int s = 0; s < 8; ++s) {
-            const __m256i yj = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y0[b].qs + s * 32));
-
-            // Row 0
-            const uint8_t sc_b0 = sc0[s >> 1];
-            const __m256i vsc0  = _mm256_set1_epi16(static_cast<int16_t>(1 + 2 * static_cast<int>((s & 1) ? (sc_b0 >> 4) : (sc_b0 & 0x0Fu))));
-            const uint8_t* qs0s = qs0 + s * 8;
-            const uint32_t qh0s = qh0[s];
-            const __m256i q3_0  = _mm256_set_epi32(
-                static_cast<int>(g_cpu_iq3s_grid[qs0s[7] | ((qh0s & 0x80u) << 1)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs0s[6] | ((qh0s & 0x40u) << 2)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs0s[5] | ((qh0s & 0x20u) << 3)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs0s[4] | ((qh0s & 0x10u) << 4)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs0s[3] | ((qh0s & 0x08u) << 5)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs0s[2] | ((qh0s & 0x04u) << 6)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs0s[1] | ((qh0s & 0x02u) << 7)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs0s[0] | ((qh0s & 0x01u) << 8)])
-            );
-            uint32_t s32_0;
-            std::memcpy(&s32_0, sg0 + s * 4, sizeof(uint32_t));
-            const __m256i sb0   = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(s32_0)), kSignShuf), kBitMask);
-            const __m256i sgn0  = _mm256_or_si256(_mm256_cmpeq_epi8(sb0, kBitMask), kOnes);
-
-            // Row 1
-            const uint8_t sc_b1 = sc1[s >> 1];
-            const __m256i vsc1  = _mm256_set1_epi16(static_cast<int16_t>(1 + 2 * static_cast<int>((s & 1) ? (sc_b1 >> 4) : (sc_b1 & 0x0Fu))));
-            const uint8_t* qs1s = qs1 + s * 8;
-            const uint32_t qh1s = qh1[s];
-            const __m256i q3_1  = _mm256_set_epi32(
-                static_cast<int>(g_cpu_iq3s_grid[qs1s[7] | ((qh1s & 0x80u) << 1)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs1s[6] | ((qh1s & 0x40u) << 2)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs1s[5] | ((qh1s & 0x20u) << 3)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs1s[4] | ((qh1s & 0x10u) << 4)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs1s[3] | ((qh1s & 0x08u) << 5)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs1s[2] | ((qh1s & 0x04u) << 6)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs1s[1] | ((qh1s & 0x02u) << 7)]),
-                static_cast<int>(g_cpu_iq3s_grid[qs1s[0] | ((qh1s & 0x01u) << 8)])
-            );
-            uint32_t s32_1;
-            std::memcpy(&s32_1, sg1 + s * 4, sizeof(uint32_t));
-            const __m256i sb1   = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(s32_1)), kSignShuf), kBitMask);
-            const __m256i sgn1  = _mm256_or_si256(_mm256_cmpeq_epi8(sb1, kBitMask), kOnes);
-
-            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(q3_0, _mm256_sign_epi8(yj, sgn0)), vsc0));
-            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(q3_1, _mm256_sign_epi8(yj, sgn1)), vsc1));
-        }
-
-        sum0 += db0 * static_cast<float>(hsum256_epi32(a0));
-        sum1 += db1 * static_cast<float>(hsum256_epi32(a1));
-    }
-
-    out0 = sum0;
-    out1 = sum1;
+    vec_dot_iq3_s_q8_K_reg<1>(w_row0, &y0, n_blocks, &out0);
+    vec_dot_iq3_s_q8_K_reg<1>(w_row1, &y0, n_blocks, &out1);
 }
 
 // System 2C: 2-row-unrolled register-pinned IQ4_XS kernel for m == 1 (blk.24..39 gate/up)

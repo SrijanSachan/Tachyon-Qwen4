@@ -2945,7 +2945,7 @@ __global__ void hc_up_gated_mix_q8_0_presilu_batch_kernel(
 // Strike E5.1: Ada sm_89 native __dp4a Q8_0 SoA x 16B-aligned Q8_1 SoA batch GEMV!
 // Both W_soa->qs and x_q8.qs are guaranteed 16B-aligned for every row and 32-element block.
 template <int B>
-__launch_bounds__(128, 4)
+__launch_bounds__(256, 2)
 __global__ void matvec_q8_0_soa_dp4a_batch_kernel(
     const uint8_t* __restrict__ W_soa,
     const int8_t*  __restrict__ x_q8_qs,
@@ -2958,7 +2958,7 @@ __global__ void matvec_q8_0_soa_dp4a_batch_kernel(
 ) {
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane    = threadIdx.x & 31u;
-    const uint32_t row     = blockIdx.x * 4u + warp_id;
+    const uint32_t row     = blockIdx.x * (blockDim.x >> 5) + warp_id;
     if (row >= out_dim) return;
 
     const uint32_t blk_in_warp = lane >> 2; // 0..7
@@ -3180,15 +3180,17 @@ void gpu_hc_up_gated_mix_presilu_batch(
             hidden_dim, hc_count, down_stride, mix_scale
         );
         if (d_branch_in_q8_out.qs && d_branch_in_q8_out.d && (hidden_dim % 32u == 0u)) {
-            const uint32_t total_blocks = batch_n * (hidden_dim >> 5);
-            const uint32_t qgrid        = (total_blocks + 3u) / 4u;
-            quantize_f32_to_q8_1_soa_batch_kernel<<<qgrid, 128u, 0, stream>>>(
-                d_branch_in_out, d_branch_in_q8_out.qs, d_branch_in_q8_out.d, total_blocks
-            );
+            gpu_quantize_q8_1_batch(d_branch_in_out, d_branch_in_q8_out, hidden_dim, batch_n, stream);
         }
         return;
     }
     throw std::runtime_error("gpu_hc_up_gated_mix_presilu_batch fallback not supported for this dtype/shape");
+}
+
+void gpu_quantize_q8_1_batch(const float* input, Q8_1SoA output, uint32_t hidden, uint32_t n, cudaStream_t stream) {
+    const uint32_t blocks = n * (hidden >> 5);
+    quantize_f32_to_q8_1_soa_batch_kernel<<<(blocks + 3u) / 4u, 128u, 0, stream>>>(
+        input, output.qs, output.d, blocks);
 }
 
 void gpu_matvec_q8_0_soa_dp4a_batch(
@@ -3200,18 +3202,20 @@ void gpu_matvec_q8_0_soa_dp4a_batch(
     uint32_t     batch_n,
     float        scale,
     bool         accumulate,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint32_t     warps
 ) {
-    const uint32_t grid = (out_dim + 3u) / 4u;
+    if (warps != 2 && warps != 4 && warps != 8) throw std::invalid_argument("invalid DP4A block size");
+    const uint32_t grid = (out_dim + warps - 1) / warps;
     const auto* w = static_cast<const uint8_t*>(d_weight_soa);
     switch (batch_n) {
-        case 1: matvec_q8_0_soa_dp4a_batch_kernel<1><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
-        case 2: matvec_q8_0_soa_dp4a_batch_kernel<2><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
-        case 3: matvec_q8_0_soa_dp4a_batch_kernel<3><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
-        case 4: matvec_q8_0_soa_dp4a_batch_kernel<4><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
-        case 5: matvec_q8_0_soa_dp4a_batch_kernel<5><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
-        case 6: matvec_q8_0_soa_dp4a_batch_kernel<6><<<grid, 128u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
-        default: break;
+        case 1: matvec_q8_0_soa_dp4a_batch_kernel<1><<<grid, warps * 32u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 2: matvec_q8_0_soa_dp4a_batch_kernel<2><<<grid, warps * 32u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 3: matvec_q8_0_soa_dp4a_batch_kernel<3><<<grid, warps * 32u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 4: matvec_q8_0_soa_dp4a_batch_kernel<4><<<grid, warps * 32u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 5: matvec_q8_0_soa_dp4a_batch_kernel<5><<<grid, warps * 32u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        case 6: matvec_q8_0_soa_dp4a_batch_kernel<6><<<grid, warps * 32u, 0, stream>>>(w, d_x_q8.qs, d_x_q8.d, d_y_batch, in_dim, out_dim, scale, accumulate); break;
+        default: throw std::invalid_argument("unsupported DP4A width");
     }
 }
 

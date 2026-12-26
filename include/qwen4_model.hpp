@@ -191,6 +191,11 @@ public:
     Qwen4Model& operator=(const Qwen4Model&) = delete;
 
     void reset_state();
+    void seed_sampling(uint32_t seed) { rng_.seed(seed); }
+    // Greedy control using the verifier's arithmetic, with no draft or rollback.
+    int32_t greedy_verifier_step(int32_t token, uint32_t pos);
+    void diagnose_greedy_prefix(const std::vector<int32_t>& prompt, const std::vector<int32_t>& prefix,
+                                int32_t legacy_id, int32_t verifier_id);
     void set_arch_flags(const ArchFlags& flags);
     void set_spec_config(const SpecConfig& scfg) noexcept { spec_cfg_ = scfg; }
     void init_draft_vocab(const std::vector<int32_t>& base_ids);
@@ -198,6 +203,7 @@ public:
     [[nodiscard]] const VerifyCostProfile& verify_cost_profile() const noexcept { return verify_cost_; }
     void set_verify_cost_profile(const VerifyCostProfile& p) noexcept { verify_cost_ = p; }
     VerifyCostProfile calibrate_verify_cost();
+    bool benchmark_verify_widths(const std::vector<int32_t>& ids, uint32_t runs);
     [[nodiscard]] const ReflexBandit& reflex_bandit() const noexcept { return reflex_bandit_; }
     void reset_reflex_bandit() noexcept { reflex_bandit_.reset(); }
 
@@ -273,6 +279,15 @@ public:
     bool     save_hot_freq_file(const std::string& path);
     uint32_t build_static_iq3s_hot_cache(uint32_t max_budget_mib = 480u, uint32_t min_free_vram_mib = 880u);
     void     clear_static_hot_cache();
+    struct AdaptiveStats {
+        uint32_t swaps = 0;
+        uint64_t bytes = 0, routes = 0, hits = 0, original_hits = 0;
+        size_t min_free_mib = SIZE_MAX;
+        double update_ms = 0;
+    };
+    void set_adaptive_cache(bool enable, bool phase4_control = false);
+    [[nodiscard]] bool adaptive_cache_active() const noexcept { return adaptive_ != nullptr; }
+    [[nodiscard]] AdaptiveStats adaptive_stats() const noexcept { return adaptive_stats_; }
     [[nodiscard]] uint32_t static_hot_expert_count() const noexcept { return static_hot_count_ + static_hot_iq4xs_count_; }
     [[nodiscard]] uint32_t static_hot_iq3s_count()   const noexcept { return static_hot_count_; }
     [[nodiscard]] uint32_t static_hot_iq4xs_count()  const noexcept { return static_hot_iq4xs_count_; }
@@ -285,13 +300,13 @@ public:
     float    self_test_gpu_topk_sparse_verify();
     float    self_test_fused_hc_kernel();
     float    self_test_k8v4_qsa();
+    struct Dp4aPlan {
+        std::array<uint32_t, kMaxVerifyBatch> warps{};
+        bool enabled = false;
+    };
     struct Q8Dp4aSelfTestResult {
-        float  max_rel_err  = -1.0f;
-        double fp32_us[3]{};
-        double dp4a_us[3]{};
-        double fp32_gbs[3]{};
-        double dp4a_gbs[3]{};
-        bool   auto_enabled = false;
+        float max_rel_err = -1.0f;
+        bool auto_enabled = false;
     };
     Q8Dp4aSelfTestResult self_test_q8_dp4a_vs_fp32();
     struct TreeSelfTestResult {
@@ -471,6 +486,11 @@ private:
     std::array<int32_t, 3>   token_hist_{248044, 248044, 248044};
     std::vector<float>       h_logits_;
     float*                   h_ple_embd_pinned_ = nullptr;
+    struct RouteTrace {
+        std::vector<float> hidden;
+        std::vector<int32_t> ids;
+    };
+    std::vector<RouteTrace>* diagnostic_trace_ = nullptr;
     std::mt19937             rng_{42};
 
     const TensorDescriptor* token_embd_     = nullptr;
@@ -551,6 +571,7 @@ private:
     float*   d_batch_hc_up_4x_      = nullptr;
     float*   d_batch_branch_in_     = nullptr;
     Q8_1SoA  d_batch_branch_in_q8_{};
+    Dp4aPlan gdn_plan_{}, qsa_plan_{};
     bool     q8_dp4a_enabled_       = false;
     float*   d_batch_branch_out_    = nullptr;
     float*   d_batch_qkv_gate_      = nullptr;
@@ -626,6 +647,26 @@ private:
     std::vector<int32_t>      h_draft_vocab_ids_;
     std::vector<uint8_t>      draft_vocab_in_set_;
     int32_t*                  d_draft_vocab_ids_ = nullptr;
+
+    // The GPU allocations and graph pointers stay fixed. Only the tail of
+    // each format's frequency-ranked slots may change within a conversation.
+    struct AdaptiveCache {
+        struct Slot { uint32_t index, original, key; };
+        std::vector<Slot> slots[2];
+        std::array<uint16_t, kHotLayerLimit * 256> scores{};
+        std::array<bool, kHotLayerLimit * 256> original_hot{};
+        int32_t routes[kHotLayerLimit][kMaxVerifyBatch][8]{};
+        static constexpr uint32_t initial = 32;
+        static constexpr uint32_t steady = 128;
+    };
+    bool adaptive_requested_ = false;
+    bool phase4_control_ = false;
+    std::unique_ptr<AdaptiveCache> adaptive_;
+    AdaptiveStats adaptive_stats_{};
+    void init_adaptive_cache();
+    void update_adaptive_cache(bool restore);
+    void commit_routes(uint32_t start, uint32_t count, uint32_t alternate = 0);
+    uint32_t cache_window(uint32_t pos) const noexcept;
 
     std::array<std::array<int32_t, 256>, kHotLayerLimit>  static_hot_slot_{};
     std::array<std::array<uint32_t, 256>, kHotLayerLimit> expert_freq_{};
