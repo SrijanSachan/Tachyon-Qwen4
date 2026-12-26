@@ -3734,7 +3734,8 @@ __global__ void deltanet_conv_tree_batch_kernel(
     float*                __restrict__ qkv_conv_out_batch,
     uint32_t batch_n,
     bool rev_conv,
-    const VerifyTreeMeta* __restrict__ d_tree_meta
+    const VerifyTreeMeta* __restrict__ d_tree_meta,
+    float* __restrict__ replay_qkv
 ) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= 8192u) return;
@@ -3756,6 +3757,8 @@ __global__ void deltanet_conv_tree_batch_kernel(
 
     for (uint32_t t = 0u; t < batch_n; ++t) {
         const float s3 = qkv_gate_batch[static_cast<size_t>(t) * 12288u + c];
+        // Save the raw, pre-convolution input while it is already in a register.
+        if (replay_qkv) replay_qkv[static_cast<size_t>(t) * 8192u + c] = s3;
         if (b_len > 0 && static_cast<int>(t) >= b_idx && static_cast<int>(t) < b_idx + b_len) {
             const float acc = n0_0 * w0 + n0_1 * w1 + n0_2 * w2 + s3 * w3;
             qkv_conv_out_batch[static_cast<size_t>(t) * 8192u + c] = acc / (1.0f + expf(-acc));
@@ -3971,11 +3974,12 @@ void gpu_deltanet_conv_tree_batch(
     uint32_t              batch_n,
     bool                  rev_conv,
     const VerifyTreeMeta* d_tree_meta,
-    cudaStream_t          stream
+    cudaStream_t          stream,
+    float*                d_replay_qkv
 ) {
     deltanet_conv_tree_batch_kernel<<<8192u / 256u, 256u, 0, stream>>>(
         d_qkv_gate_batch, d_conv_weight, d_conv_state, d_node0_conv_scratch,
-        d_qkv_conv_out_batch, batch_n, rev_conv, d_tree_meta
+        d_qkv_conv_out_batch, batch_n, rev_conv, d_tree_meta, d_replay_qkv
     );
 }
 

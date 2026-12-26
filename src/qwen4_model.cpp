@@ -375,6 +375,7 @@ Qwen4Model::Qwen4Model(const TierLoader& loader, PhysicalCorePool& pool, const M
         alloc_dev(d_hot_in_,              kMaxVerifyBatch * H,                    "d_hot_in");
         alloc_dev(d_hot_out_,             kMaxVerifyBatch * H,                    "d_hot_out");
 
+        alloc_mapped(h_batch_argmax_, d_mapped_batch_argmax_, kMaxVerifyBatch, "mapped_batch_argmax");
         alloc_mapped(h_batch_hidden_in_, d_mapped_batch_hidden_in_, kMaxVerifyBatch * H,          "mapped_batch_hidden_in");
         alloc_mapped(h_batch_topk_idx_,  d_mapped_batch_topk_idx_,  kMaxVerifyBatch * cfg_.top_k, "mapped_batch_topk_idx");
         alloc_mapped(h_batch_topk_wt_,   d_mapped_batch_topk_wt_,   kMaxVerifyBatch * cfg_.top_k, "mapped_batch_topk_wt");
@@ -478,6 +479,7 @@ Qwen4Model::~Qwen4Model() {
         free_dev(snap.d_ple_ring);
     }
 
+    free_pinned(h_batch_argmax_); d_mapped_batch_argmax_ = nullptr;
     free_pinned(h_batch_hidden_in_); free_pinned(h_batch_topk_idx_);
     free_pinned(h_batch_topk_wt_);   free_pinned(h_batch_cpu_out_);
     d_mapped_batch_hidden_in_ = nullptr;
@@ -2009,30 +2011,49 @@ void Qwen4Model::restore_snapshot(uint32_t snap_idx) {
     const uint32_t kept = snap_idx + 1u;
     const auto& af = cfg_.arch;
     capture_or_launch(snap_restore_graphs_[snap_idx], stream_, [&]() {
-        // 1. Single contiguous D2D restore of all 30 DeltaNet conv+SSM states
-        check_cuda_m(cudaMemcpyAsync(d_dn_state_slab_, d_pre_dn_state_slab_, dn_state_slab_bytes_, cudaMemcpyDeviceToDevice, stream_), "restore dn_state_slab");
-        // 2. Bit-for-bit exact replay of conv1d + recurrence for kept tokens [0 .. kept-1]
-        for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
-            if (!layers_[l].is_qsa) {
-                const LayerWeights& lw = layers_[l];
-                for (uint32_t t = 0; t < kept; ++t) {
-                    gpu_deltanet_conv_only(
-                        d_dn_replay_qkv_in_[l] + static_cast<size_t>(t) * 8192u,
-                        static_cast<const float*>(lw.ssm_conv1d->data),
-                        d_conv_states_[l],
-                        d_batch_qkv_conv_ + static_cast<size_t>(t) * 8192u,
-                        af.gdn_rev_conv, stream_
-                    );
-                }
-                gpu_deltanet_recurrence_batch(
-                    d_batch_qkv_conv_, d_batch_qkv_gate_, d_dn_replay_ba_[l],
+        if (!phase6_pipeline_control_ && cfg_.num_layers <= DeltaNetReplayPlan::capacity) {
+            DeltaNetReplayPlan plan{};
+            for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+                const auto& lw = layers_[l];
+                if (lw.is_qsa) continue;
+                plan.layers[plan.count++] = {
+                    d_pre_dn_state_slab_ + (d_conv_states_[l] - d_dn_state_slab_),
+                    d_pre_dn_state_slab_ + (d_ssm_states_[l] - d_dn_state_slab_),
+                    d_dn_replay_qkv_in_[l], d_dn_replay_ba_[l],
+                    static_cast<const float*>(lw.ssm_conv1d->data),
                     static_cast<const float*>(lw.ssm_a->data),
                     static_cast<const float*>(lw.ssm_dt_bias->data),
-                    static_cast<const float*>(lw.ssm_norm->data),
-                    d_ssm_states_[l], d_batch_attn_tmp_4096_,
-                    nullptr, nullptr, nullptr,
-                    kept, cfg_.rms_eps, af.gdn_tiled_qk, af.gdn_sigmoid_gate, af.gdn_swap_ba, stream_
-                );
+                    d_conv_states_[l], d_ssm_states_[l]
+                };
+            }
+            gpu_deltanet_replay(plan, kept, cfg_.rms_eps, af.gdn_rev_conv,
+                                 af.gdn_tiled_qk, af.gdn_swap_ba, stream_);
+        } else {
+            // 1. Single contiguous D2D restore of all 30 DeltaNet conv+SSM states
+            check_cuda_m(cudaMemcpyAsync(d_dn_state_slab_, d_pre_dn_state_slab_, dn_state_slab_bytes_, cudaMemcpyDeviceToDevice, stream_), "restore dn_state_slab");
+            // 2. Bit-for-bit exact replay of conv1d + recurrence for kept tokens [0 .. kept-1]
+            for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+                if (!layers_[l].is_qsa) {
+                    const LayerWeights& lw = layers_[l];
+                    for (uint32_t t = 0; t < kept; ++t) {
+                        gpu_deltanet_conv_only(
+                            d_dn_replay_qkv_in_[l] + static_cast<size_t>(t) * 8192u,
+                            static_cast<const float*>(lw.ssm_conv1d->data),
+                            d_conv_states_[l],
+                            d_batch_qkv_conv_ + static_cast<size_t>(t) * 8192u,
+                            af.gdn_rev_conv, stream_
+                        );
+                    }
+                    gpu_deltanet_recurrence_batch(
+                        d_batch_qkv_conv_, d_batch_qkv_gate_, d_dn_replay_ba_[l],
+                        static_cast<const float*>(lw.ssm_a->data),
+                        static_cast<const float*>(lw.ssm_dt_bias->data),
+                        static_cast<const float*>(lw.ssm_norm->data),
+                        d_ssm_states_[l], d_batch_attn_tmp_4096_,
+                        nullptr, nullptr, nullptr,
+                        kept, cfg_.rms_eps, af.gdn_tiled_qk, af.gdn_sigmoid_gate, af.gdn_swap_ba, stream_
+                    );
+                }
             }
         }
         if (ple_assets_ok_ && d_ple_conv_ring_ && snap.d_ple_ring) {
@@ -2043,13 +2064,48 @@ void Qwen4Model::restore_snapshot(uint32_t snap_idx) {
     token_hist_ = snap.token_hist;
 }
 
-float Qwen4Model::self_test_deltanet_replay_rollback() {
+float Qwen4Model::self_test_deltanet_replay_rollback(bool compare_pipeline) {
     if (!d_dn_state_slab_ || !d_pre_dn_state_slab_ || layers_.empty()) return -1.0f;
     const int32_t t4[4] = { 100, 200, 300, 400 };
     const int32_t t2[2] = { 100, 200 };
     const int32_t tn[1] = { 500 };
     uint32_t du = 0u, dt = 0u;
 
+    if (compare_pipeline) {
+        // Start with nonzero history. Both graphs replay the same immutable
+        // snapshot. Compare the complete state, including unused conv rows.
+        const int32_t input[kMaxVerifyBatch] = { 300, 400, 500, 600, 700, 800 };
+        reset_state();
+        forward_verify_batch(t2, 2u, 0u, false, LogitMode::None, du, dt);
+        forward_verify_batch(input, kMaxVerifyBatch, 2u, true, LogitMode::None, du, dt);
+        std::vector<unsigned char> reference(dn_state_slab_bytes_), actual(dn_state_slab_bytes_);
+        for (uint32_t kept = 1; kept < kMaxVerifyBatch; ++kept) {
+            auto measure = [&](bool control, unsigned char* dest) {
+                set_phase6_pipeline_control(control);
+                check_cuda_m(cudaMemsetAsync(d_dn_state_slab_, 0xff, dn_state_slab_bytes_, stream_), "poison replay output");
+                restore_snapshot(kept - 1);
+                check_cuda_m(cudaMemcpyAsync(dest, d_dn_state_slab_, dn_state_slab_bytes_, cudaMemcpyDeviceToHost, stream_), "copy replay state");
+                check_cuda_m(cudaStreamSynchronize(stream_), "replay warmup");
+                std::array<double, 7> ms{};
+                for (auto& sample : ms) {
+                    const auto start = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 8; ++i) restore_snapshot(kept - 1);
+                    check_cuda_m(cudaStreamSynchronize(stream_), "time replay");
+                    sample = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 8;
+                }
+                std::sort(ms.begin(), ms.end());
+                return ms[3];
+            };
+            const double old_ms = measure(true, reference.data());
+            const double new_ms = measure(false, actual.data());
+            const auto mismatch = std::mismatch(reference.begin(), reference.end(), actual.begin());
+            if (mismatch.first != reference.end()) {
+                throw std::runtime_error("DeltaNet state mismatch after keeping " + std::to_string(kept)
+                    + " tokens at byte " + std::to_string(mismatch.first - reference.begin()));
+            }
+            std::printf("[Replay] kept=%u phase6=%.3fms phase7=%.3fms bitwise=PASS\n", kept, old_ms, new_ms);
+        }
+    }
     std::vector<float> l_rb(cfg_.vocab_size);
     std::vector<float> l_ref(cfg_.vocab_size);
     float mx = 0.0f;
@@ -2091,7 +2147,11 @@ float Qwen4Model::self_test_gpu_topk_sparse_verify() {
     std::normal_distribution<float> nd(0.0f, 3.0f);
     for (auto& v : h_logits) v = nd(rng);
 
+    // Tie the winning logits in different slices to test lowest-ID selection.
+    h_logits[1] = h_logits[V - 1] = 32.f;
     check_cuda_m(cudaMemcpyAsync(d_batch_logits_, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice, stream_), "st topk H2D");
+    gpu_topk_logits_batch(d_batch_logits_, N, V, 1, d_topk_batch_stage_vals_, d_topk_batch_stage_ids_,
+                          d_topk_out_vals_, d_mapped_batch_argmax_, stream_);
     gpu_topk_logits_batch(
         d_batch_logits_, N, V, TK,
         d_topk_batch_stage_vals_, d_topk_batch_stage_ids_,
@@ -2115,6 +2175,8 @@ float Qwen4Model::self_test_gpu_topk_sparse_verify() {
         std::partial_sort(idx.begin(), idx.begin() + TK, idx.end(), [&](int32_t a, int32_t b) {
             return (row[a] > row[b]) || (row[a] == row[b] && a < b);
         });
+        if (h_batch_argmax_[r] != idx.front())
+            throw std::runtime_error("Mapped greedy token mismatch at row " + std::to_string(r));
         float ref_v[TK];
         int32_t ref_i[TK];
         for (uint32_t j = 0u; j < TK; ++j) {
@@ -2903,15 +2965,23 @@ void Qwen4Model::forward_verify_batch(
             // Keep routing in FP32. Quantization here can change the expert set.
             gpu_matvec_batch(lw.ffn_gate_inp->data, lw.ffn_gate_inp->dtype,
                              d_batch_branch_in_, d_batch_router_logits_, H, cfg_.num_experts, n_tokens, 1.0f, false, stream_);
-            gpu_router_topk_softmax_batch(
-                d_batch_router_logits_, cfg_.num_experts, cfg_.top_k, n_tokens,
-                d_batch_topk_idx_, d_batch_topk_wt_, af.moe_norm_topk, stream_
-            );
-            gpu_stage_moe_batch(
-                d_batch_branch_in_, d_batch_topk_idx_, d_batch_topk_wt_,
-                d_mapped_batch_hidden_in_, d_mapped_batch_topk_idx_, d_mapped_batch_topk_wt_,
-                n_tokens * H, n_tokens * cfg_.top_k, stream_
-            );
+            if (!phase6_pipeline_control_ && cfg_.num_experts == 256 && cfg_.top_k == 8) {
+                gpu_router_top8_stage_batch(
+                    d_batch_router_logits_, d_batch_branch_in_, H, n_tokens,
+                    d_batch_topk_idx_, d_batch_topk_wt_, d_mapped_batch_hidden_in_,
+                    d_mapped_batch_topk_idx_, d_mapped_batch_topk_wt_, af.moe_norm_topk, stream_
+                );
+            } else {
+                gpu_router_topk_softmax_batch(
+                    d_batch_router_logits_, cfg_.num_experts, cfg_.top_k, n_tokens,
+                    d_batch_topk_idx_, d_batch_topk_wt_, af.moe_norm_topk, stream_
+                );
+                gpu_stage_moe_batch(
+                    d_batch_branch_in_, d_batch_topk_idx_, d_batch_topk_wt_,
+                    d_mapped_batch_hidden_in_, d_mapped_batch_topk_idx_, d_mapped_batch_topk_wt_,
+                    n_tokens * H, n_tokens * cfg_.top_k, stream_
+                );
+            }
         };
 
         if (lw.is_qsa) {
@@ -2973,24 +3043,32 @@ void Qwen4Model::forward_verify_batch(
                 } else {
                     gpu_matvec_batch(lw.attn_qkv_gate->data, lw.attn_qkv_gate->dtype, d_batch_branch_in_, d_batch_qkv_gate_, H, 12288, n_tokens, 1.0f, false, stream_);
                 }
-                gpu_matvec_batch(lw.ssm_beta_alpha->data, lw.ssm_beta_alpha->dtype, d_batch_branch_in_, d_batch_beta_alpha_, H, 64,    n_tokens, 1.0f, false, stream_);
+                // The snapshot lives until verification finishes. Its beta/alpha
+                // buffer is also a valid projection destination for the recurrence.
+                const bool direct_replay = save_snapshots && !phase6_pipeline_control_;
+                float* beta_alpha = direct_replay ? d_dn_replay_ba_[l] : d_batch_beta_alpha_;
+                gpu_matvec_batch(lw.ssm_beta_alpha->data, lw.ssm_beta_alpha->dtype, d_batch_branch_in_,
+                                 beta_alpha, H, 64, n_tokens, 1.0f, false, stream_);
                 if (save_snapshots) {
-                    check_cuda_m(cudaMemcpyAsync(d_dn_replay_ba_[l], d_batch_beta_alpha_, static_cast<size_t>(n_tokens) * 64u * sizeof(float), cudaMemcpyDeviceToDevice, stream_), "save dn_replay_ba");
-                    for (uint32_t t = 0; t < n_tokens; ++t) {
-                        check_cuda_m(cudaMemcpyAsync(
-                            d_dn_replay_qkv_in_[l] + static_cast<size_t>(t) * 8192u,
-                            d_batch_qkv_gate_ + static_cast<size_t>(t) * 12288u,
-                            8192u * sizeof(float), cudaMemcpyDeviceToDevice, stream_
-                        ), "save dn_replay_qkv_in");
+                    if (!direct_replay) {
+                        check_cuda_m(cudaMemcpyAsync(d_dn_replay_ba_[l], d_batch_beta_alpha_, static_cast<size_t>(n_tokens) * 64u * sizeof(float), cudaMemcpyDeviceToDevice, stream_), "save dn_replay_ba");
+                        for (uint32_t t = 0; t < n_tokens; ++t) {
+                            check_cuda_m(cudaMemcpyAsync(
+                                d_dn_replay_qkv_in_[l] + static_cast<size_t>(t) * 8192u,
+                                d_batch_qkv_gate_ + static_cast<size_t>(t) * 12288u,
+                                8192u * sizeof(float), cudaMemcpyDeviceToDevice, stream_
+                            ), "save dn_replay_qkv_in");
+                        }
                     }
                     gpu_deltanet_conv_tree_batch(
                         d_batch_qkv_gate_,
                         static_cast<const float*>(lw.ssm_conv1d->data),
                         d_conv_states_[l], d_dn_node0_conv_,
-                        d_batch_qkv_conv_, n_tokens, af.gdn_rev_conv, d_tree_meta_, stream_
+                        d_batch_qkv_conv_, n_tokens, af.gdn_rev_conv, d_tree_meta_, stream_,
+                        direct_replay ? d_dn_replay_qkv_in_[l] : nullptr
                     );
                     gpu_deltanet_recurrence_tree_batch(
-                        d_batch_qkv_conv_, d_batch_qkv_gate_, d_batch_beta_alpha_,
+                        d_batch_qkv_conv_, d_batch_qkv_gate_, beta_alpha,
                         static_cast<const float*>(lw.ssm_a->data),
                         static_cast<const float*>(lw.ssm_dt_bias->data),
                         static_cast<const float*>(lw.ssm_norm->data),
@@ -3292,11 +3370,11 @@ void Qwen4Model::forward_verify_batch(
         }
     }
 
-    // 4. Save all N final 4-stream hidden states + Conditional LM Head (None / LastOnly / All)
-    check_cuda_m(
-        cudaMemcpyAsync(d_batch_saved_H_, d_batch_streams_4x_, n_tokens * hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
-        "save batch H"
-    );
+    // DFlash2 consumes the intermediate taps. Only MTP needs final hidden rows.
+    if (!dflash2_ready_ || phase6_pipeline_control_) {
+        check_cuda_m(cudaMemcpyAsync(d_batch_saved_H_, d_batch_streams_4x_, n_tokens * hc_dim * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, stream_), "save batch H");
+    }
 
     if (logit_mode == LogitMode::None) {
         return;
@@ -3329,7 +3407,15 @@ void Qwen4Model::forward_verify_batch(
             gpu_hc_gated_mix_batch(d_batch_hc_norm_, d_batch_hc_up_4x_, d_batch_branch_in_, H, n_tokens, af.hc_mix_scale, stream_);
         }
         gpu_matvec_batch(output_weight_->data, output_weight_->dtype, d_batch_branch_in_, d_batch_logits_, H, cfg_.vocab_size, n_tokens, 1.0f, false, stream_);
-        gpu_argmax_batch(d_batch_logits_, cfg_.vocab_size, n_tokens, d_batch_argmax_, stream_);
+        if (phase6_pipeline_control_) {
+            gpu_argmax_batch(d_batch_logits_, cfg_.vocab_size, n_tokens, d_batch_argmax_, stream_);
+        } else {
+            // Reuse the sparse verifier's workspace. The final reduction writes
+            // the winning IDs straight to pinned host memory, one per row.
+            gpu_topk_logits_batch(d_batch_logits_, n_tokens, cfg_.vocab_size, 1,
+                                  d_topk_batch_stage_vals_, d_topk_batch_stage_ids_,
+                                  d_topk_out_vals_, d_mapped_batch_argmax_, stream_);
+        }
     };
     const auto tgl_out0 = std::chrono::steady_clock::now();
     if (use_graphs) capture_or_launch(gset->out_all, stream_, emit_out_all);
@@ -3396,12 +3482,111 @@ void Qwen4Model::diagnose_greedy_prefix(const std::vector<int32_t>& prompt, cons
     reset_state();
 }
 
+void Qwen4Model::check_router_stage(bool benchmark) {
+    if (cfg_.num_experts != 256 || cfg_.top_k != 8 || !d_batch_router_logits_) return;
+    // Use only the inference buffers, before any live request.
+    const uint32_t H = cfg_.hidden_dim;
+    std::array<float, kMaxVerifyBatch * 256> logits;
+    std::vector<float> hidden(kMaxVerifyBatch * H);
+    for (size_t i = 0; i < hidden.size(); ++i) hidden[i] = (int(i % 257) - 128) / 64.f;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        switch (i / 256) {
+            case 0: logits[i] = 0.f; break; // ties across all warps
+            case 1: logits[i] = i % 256 == 255 ? 500.f : -500.f; break;
+            case 2: logits[i] = float(i % 17); break;
+            default: logits[i] = 3.1f * std::sin(float(i) * 0.713f); break;
+        }
+    }
+    check_cuda_m(cudaMemcpyAsync(d_batch_router_logits_, logits.data(), sizeof(logits), cudaMemcpyHostToDevice, stream_), "router logits");
+    check_cuda_m(cudaMemcpyAsync(d_batch_branch_in_, hidden.data(), hidden.size() * sizeof(float), cudaMemcpyHostToDevice, stream_), "router inputs");
+    auto launch = [&](bool fused, uint32_t n, bool norm) {
+        if (fused) {
+            gpu_router_top8_stage_batch(d_batch_router_logits_, d_batch_branch_in_, H, n, d_batch_topk_idx_,
+                                        d_batch_topk_wt_, d_mapped_batch_hidden_in_, d_mapped_batch_topk_idx_,
+                                        d_mapped_batch_topk_wt_, norm, stream_);
+        } else {
+            gpu_router_topk_softmax_batch(d_batch_router_logits_, 256, 8, n, d_batch_topk_idx_, d_batch_topk_wt_, norm, stream_);
+            gpu_stage_moe_batch(d_batch_branch_in_, d_batch_topk_idx_, d_batch_topk_wt_, d_mapped_batch_hidden_in_,
+                                d_mapped_batch_topk_idx_, d_mapped_batch_topk_wt_, n * H, n * 8, stream_);
+        }
+    };
+    for (uint32_t n = 1; n <= kMaxVerifyBatch; ++n) {
+        for (bool norm : {false, true}) {
+            launch(false, n, norm);
+            check_cuda_m(cudaStreamSynchronize(stream_), "reference router");
+            const size_t count = size_t(n) * 8;
+            std::array<int32_t, kMaxVerifyBatch * 8> ref_ids{}, ids{};
+            std::array<float, kMaxVerifyBatch * 8> ref_w{}, weights{};
+            std::copy_n(h_batch_topk_idx_, count, ref_ids.data());
+            std::copy_n(h_batch_topk_wt_, count, ref_w.data());
+            // The reference already wrote these buffers. Poison them to detect missed writes.
+            std::fill_n(h_batch_topk_idx_, count, -1);
+            std::fill_n(h_batch_topk_wt_, count, -1.f);
+            std::fill_n(h_batch_hidden_in_, n * H, -100.f);
+            check_cuda_m(cudaMemsetAsync(d_batch_topk_idx_, 0xff, count * sizeof(int32_t), stream_), "clear test IDs");
+            check_cuda_m(cudaMemsetAsync(d_batch_topk_wt_, 0xff, count * sizeof(float), stream_), "clear test weights");
+            launch(true, n, norm);
+            check_cuda_m(cudaMemcpyAsync(ids.data(), d_batch_topk_idx_, count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "test IDs");
+            check_cuda_m(cudaMemcpyAsync(weights.data(), d_batch_topk_wt_, count * sizeof(float), cudaMemcpyDeviceToHost, stream_), "test weights");
+            check_cuda_m(cudaStreamSynchronize(stream_), "fused router");
+            if (std::memcmp(ids.data(), ref_ids.data(), count * sizeof(int32_t)) ||
+                std::memcmp(weights.data(), ref_w.data(), count * sizeof(float)) ||
+                std::memcmp(h_batch_topk_idx_, ref_ids.data(), count * sizeof(int32_t)) ||
+                std::memcmp(h_batch_topk_wt_, ref_w.data(), count * sizeof(float)) ||
+                std::memcmp(h_batch_hidden_in_, hidden.data(), n * H * sizeof(float)))
+                throw std::runtime_error("GPU router/stage mismatch at width " + std::to_string(n));
+        }
+    }
+    std::printf("[SelfTest] Router + mapped MoE inputs widths=1..6 norm=off/on bitwise=PASS\n");
+    if (!benchmark) return;
+
+    struct Timer {
+        cudaEvent_t begin{}, end{};
+        ~Timer() { if (begin) cudaEventDestroy(begin); if (end) cudaEventDestroy(end); }
+    } timer;
+    check_cuda_m(cudaEventCreate(&timer.begin), "router timer start");
+    check_cuda_m(cudaEventCreate(&timer.end), "router timer end");
+    constexpr int repeats = 64;
+    for (uint32_t n : {1u, 3u, 6u}) {
+        std::array<float, 7> us[2]{};
+        for (int r = 0; r < 7; ++r) {
+            for (int pass = 0; pass < 2; ++pass) {
+                const int mode = (r + pass) % 2;
+                check_cuda_m(cudaEventRecord(timer.begin, stream_), "router start");
+                for (int k = 0; k < repeats; ++k) launch(mode != 0, n, cfg_.arch.moe_norm_topk);
+                check_cuda_m(cudaEventRecord(timer.end, stream_), "router finish");
+                check_cuda_m(cudaEventSynchronize(timer.end), "router sync");
+                float ms = 0;
+                check_cuda_m(cudaEventElapsedTime(&ms, timer.begin, timer.end), "router elapsed");
+                us[mode][r] = ms * 1000.f / repeats;
+            }
+        }
+        for (auto& samples : us) std::sort(samples.begin(), samples.end());
+        std::printf("[Router] N=%u phase6=%.2fus phase7=%.2fus\n", n, us[0][3], us[1][3]);
+    }
+}
+
+void Qwen4Model::set_phase6_pipeline_control(bool enabled) {
+    if (phase6_pipeline_control_ == enabled) return;
+    check_cuda_m(cudaStreamSynchronize(stream_), "finish pipeline before switching graphs");
+    destroy_cuda_graphs();
+    phase6_pipeline_control_ = enabled;
+}
+
+void Qwen4Model::read_batch_argmax(int32_t* ids, uint32_t n) {
+    if (phase6_pipeline_control_) {
+        check_cuda_m(cudaMemcpyAsync(ids, d_batch_argmax_, n * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream_), "D2H batch argmax");
+    }
+    check_cuda_m(cudaStreamSynchronize(stream_), "sync batch argmax");
+    if (!phase6_pipeline_control_) std::copy_n(h_batch_argmax_, n, ids);
+}
+
 int32_t Qwen4Model::greedy_verifier_step(int32_t token, uint32_t pos) {
     uint32_t unique = 0, total = 0;
     forward_verify_batch(&token, 1u, pos, false, LogitMode::All, unique, total);
     int32_t result;
-    check_cuda_m(cudaMemcpyAsync(&result, d_batch_argmax_, sizeof(result), cudaMemcpyDeviceToHost, stream_), "verifier argmax");
-    check_cuda_m(cudaStreamSynchronize(stream_), "sync verifier argmax");
+    read_batch_argmax(&result, 1);
     commit_routes(pos, 1);
     return result;
 }
@@ -3768,7 +3953,7 @@ bool Qwen4Model::benchmark_verify_widths(const std::vector<int32_t>& ids, uint32
             check_cuda_m(cudaStreamSynchronize(stream_), "fixed-input verify");
             const auto stop = std::chrono::steady_clock::now();
             if (r) times.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
-            check_cuda_m(cudaMemcpy(got.data(), d_batch_argmax_, n * sizeof(int32_t), cudaMemcpyDeviceToHost), "fixed-input ids");
+            read_batch_argmax(got.data(), n);
             match &= std::equal(got.begin(), got.begin() + n, serial.begin());
         }
         std::sort(times.begin(), times.end());
@@ -4265,11 +4450,7 @@ SpecStepResult Qwen4Model::speculative_decode_step(
 
     if (!stochastic) {
         std::array<int32_t, kMaxVerifyBatch> target_argmax{};
-        check_cuda_m(
-            cudaMemcpyAsync(target_argmax.data(), d_batch_argmax_, N * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_),
-            "D2H batch argmax"
-        );
-        check_cuda_m(cudaStreamSynchronize(stream_), "sync batch argmax");
+        read_batch_argmax(target_argmax.data(), N);
 
         bool hit_stop = false;
         for (uint32_t k = 0; k < K; ++k) {

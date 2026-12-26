@@ -367,19 +367,34 @@ __global__ void mtp_moe_down_reduce_q4_K_kernel(
     }
 }
 
+template<bool Stage>
 __global__ void router_topk_softmax_batch_kernel(
     const float* __restrict__ d_logits_batch,
     uint32_t                  num_experts,
     uint32_t                  top_k,
     int32_t*     __restrict__ d_out_idx_batch,
     float*       __restrict__ d_out_wt_batch,
-    bool                      norm_topk_prob
+    bool                      norm_topk_prob,
+    uint32_t                  batch_n, uint32_t hidden_dim,
+    const float* __restrict__ hidden, float* __restrict__ mapped_hidden,
+    int32_t* __restrict__ mapped_ids, float* __restrict__ mapped_weights
 ) {
     const uint32_t t   = blockIdx.x;
     const uint32_t tid = threadIdx.x;
 
+    // Independent blocks stream activations to mapped host memory while the
+    // first batch_n blocks choose routes. One completion event covers both.
+    if constexpr (Stage) {
+        if (t >= batch_n) {
+            const uint32_t i = (t - batch_n) * blockDim.x + tid;
+            if (i < batch_n * hidden_dim) mapped_hidden[i] = hidden[i];
+            return;
+        }
+    }
+
     __shared__ float s_vals[256];
     __shared__ float s_red[8];
+    __shared__ float row_max;
 
     const float* logits = d_logits_batch + static_cast<size_t>(t) * num_experts;
     float v = (tid < num_experts) ? logits[tid] : -1e30f;
@@ -392,11 +407,12 @@ __global__ void router_topk_softmax_batch_kernel(
     if (tid == 0) {
         float gmx = s_red[0];
         for (int w = 1; w < 8; ++w) gmx = fmaxf(gmx, s_red[w]);
-        s_red[0] = gmx;
+        // Keep the maximum live until every warp has computed its exponential.
+        row_max = gmx;
     }
     __syncthreads();
 
-    float p = (tid < num_experts) ? expf(v - s_red[0]) : 0.0f;
+    float p = (tid < num_experts) ? expf(v - row_max) : 0.0f;
     float sm = warp_reduce_sum_moe(p);
     if ((tid & 31u) == 0) s_red[tid >> 5] = sm;
     __syncthreads();
@@ -410,7 +426,54 @@ __global__ void router_topk_softmax_batch_kernel(
     s_vals[tid] = p * s_red[0];
     __syncthreads();
 
-    if (tid == 0) {
+    if constexpr (Stage) {
+        if (tid >= 32u) return;
+        // One warp owns eight candidates per lane. Compare probabilities
+        // after softmax so rounded ties follow the serial lowest-ID rule.
+        float scores[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) scores[j] = s_vals[tid + j * 32];
+        float wsum = 0.0f, selected = 0.0f;
+        int selected_id = 0;
+        for (int k = 0; k < 8; ++k) {
+            float best = -1.0f;
+            int id = 0; // Same fallback as the serial scan for non-finite rows.
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (scores[j] > best) {
+                    best = scores[j];
+                    id = int(tid) + j * 32;
+                }
+            }
+#if __CUDA_ARCH__ >= 800
+            // Nonnegative FP32 bits have the same ordering as signed ints.
+            const int bits = __reduce_max_sync(0xffffffffu, __float_as_int(best));
+            id = __reduce_min_sync(0xffffffffu, __float_as_int(best) == bits ? id : 256);
+            best = __int_as_float(bits);
+#else
+            #pragma unroll
+            for (int off = 16; off; off >>= 1) {
+                const float v2 = __shfl_xor_sync(0xffffffffu, best, off);
+                const int i2 = __shfl_xor_sync(0xffffffffu, id, off);
+                if (v2 > best || (v2 == best && i2 < id)) { best = v2; id = i2; }
+            }
+#endif
+            if (tid == k) { selected = best; selected_id = id; }
+            wsum += best;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (int(tid) + j * 32 == id) scores[j] = -1.0f;
+            }
+        }
+        if (tid < 8) {
+            const uint32_t at = 8 * t + tid;
+            if (norm_topk_prob && wsum > 1e-12f) selected *= 1.0f / wsum;
+            d_out_idx_batch[at] = selected_id;
+            d_out_wt_batch[at] = selected;
+            mapped_ids[at] = selected_id;
+            mapped_weights[at] = selected;
+        }
+    } else if (tid == 0) {
         int32_t* out_i = d_out_idx_batch + static_cast<size_t>(t) * top_k;
         float*   out_w = d_out_wt_batch  + static_cast<size_t>(t) * top_k;
         float    wsum  = 0.0f;
@@ -484,6 +547,81 @@ __global__ void argmax_batch_kernel(
         }
         d_out_tokens[t] = gi;
     }
+}
+
+// A replay window consists of four saved conv rows followed by the verified
+// inputs. All blocks read the immutable window and write disjoint state.
+__device__ __forceinline__ float replay_row(const DeltaNetReplayPlan::Layer& l, uint32_t r, uint32_t i) {
+    return r < 4 ? l.pre_conv[r * 8192u + i] : l.qkv[(r - 4u) * 8192u + i];
+}
+
+__device__ __forceinline__ float replay_conv(const DeltaNetReplayPlan::Layer& l,
+                                             uint32_t t, uint32_t i, bool rev) {
+    const float* w = l.conv_w + i * 4u;
+    // Match conv1d_silu's rounding even when the compiler reorders loads.
+    float x = __fmul_rn(replay_row(l, t + 2u, i), w[rev ? 2 : 1]);
+    x = fmaf(replay_row(l, t + 1u, i), w[rev ? 3 : 0], x);
+    x = fmaf(replay_row(l, t + 3u, i), w[rev ? 1 : 2], x);
+    x = fmaf(replay_row(l, t + 4u, i), w[rev ? 0 : 3], x);
+    return x / (1.f + expf(-x));
+}
+
+// One block per (layer, head). Rollback needs only the recurrent state,
+// so skip the query, output projection, normalization and output gate.
+__global__ void deltanet_replay_kernel(const __grid_constant__ DeltaNetReplayPlan plan,
+                                       uint32_t kept, float eps, bool rev, bool tiled, bool swap_ba) {
+    const auto& l = plan.layers[blockIdx.y];
+    const uint32_t h = blockIdx.x;
+    const uint32_t g = tiled ? (h & 15u) : (h >> 1);
+    const uint32_t j = threadIdx.x & 127u;
+    const bool upper = threadIdx.x >= 128u;
+    const uint32_t base = upper ? 64u : 0u;
+    const uint32_t col = (h * 128u + base) * 128u + j;
+    // 32 heads x 256 threads cover all channels, including unused queries.
+    const uint32_t i = h * 256u + threadIdx.x;
+    #pragma unroll
+    for (uint32_t r = 0; r < 4u; ++r) l.conv[r * 8192u + i] = replay_row(l, kept + r, i);
+
+    __shared__ float key[128], half_pred[128], delta[128], red[4];
+    float state[64];
+    #pragma unroll
+    for (uint32_t r = 0; r < 64u; ++r) state[r] = l.pre_ssm[col + r * 128u];
+    for (uint32_t t = 0; t < kept; ++t) {
+        const float* ba = l.ba + t * 64u;
+        const float beta = 1.f / (1.f + expf(-ba[(swap_ba ? 32u : 0u) + h]));
+        const float alpha = ba[(swap_ba ? 0u : 32u) + h] + l.dt_bias[h];
+        const float decay = expf(l.a[h] * (alpha > 20.f ? alpha : log1pf(expf(alpha))));
+        float k = 0.f, v = 0.f;
+        if (!upper) {
+            k = replay_conv(l, t, 2048u + g * 128u + j, rev);
+            v = replay_conv(l, t, 4096u + h * 128u + j, rev);
+            const float sum = warp_reduce_sum_moe(k * k);
+            if ((j & 31u) == 0u) red[j >> 5] = sum;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) red[0] = rsqrtf(red[0] + red[1] + red[2] + red[3] + eps);
+        __syncthreads();
+        if (!upper) key[j] = k * red[0];
+        __syncthreads();
+
+        // Match the regular recurrence's two 64-row dot products exactly.
+        float pred = 0.f;
+        #pragma unroll
+        for (uint32_t r = 0; r < 64u; ++r) {
+            state[r] *= decay;
+            pred = fmaf(state[r], key[base + r], pred);
+        }
+        if (upper) half_pred[j] = pred;
+        __syncthreads();
+        if (!upper) delta[j] = beta * (v - (pred + half_pred[j]));
+        __syncthreads();
+        const float d = delta[j];
+        #pragma unroll
+        for (uint32_t r = 0; r < 64u; ++r) state[r] = fmaf(key[base + r], d, state[r]);
+        __syncthreads();
+    }
+    #pragma unroll
+    for (uint32_t r = 0; r < 64u; ++r) l.ssm[col + r * 128u] = state[r];
 }
 
 __global__ void deltanet_recurrence_batch_kernel(
@@ -929,8 +1067,20 @@ void gpu_router_topk_softmax_batch(
     const float* d_logits_batch, uint32_t num_experts, uint32_t top_k, uint32_t batch_n,
     int32_t* d_out_indices_batch, float* d_out_weights_batch, bool norm_topk_prob, cudaStream_t stream
 ) {
-    router_topk_softmax_batch_kernel<<<batch_n, 256, 0, stream>>>(
-        d_logits_batch, num_experts, top_k, d_out_indices_batch, d_out_weights_batch, norm_topk_prob);
+    router_topk_softmax_batch_kernel<false><<<batch_n, 256, 0, stream>>>(
+        d_logits_batch, num_experts, top_k, d_out_indices_batch, d_out_weights_batch, norm_topk_prob,
+        batch_n, 0, nullptr, nullptr, nullptr, nullptr);
+}
+
+void gpu_router_top8_stage_batch(
+    const float* logits, const float* hidden, uint32_t hidden_dim, uint32_t batch_n,
+    int32_t* ids, float* weights, float* mapped_hidden, int32_t* mapped_ids,
+    float* mapped_weights, bool norm_topk_prob, cudaStream_t stream
+) {
+    const uint32_t blocks = batch_n + (batch_n * hidden_dim + 255u) / 256u;
+    router_topk_softmax_batch_kernel<true><<<blocks, 256, 0, stream>>>(
+        logits, 256, 8, ids, weights, norm_topk_prob,
+        batch_n, hidden_dim, hidden, mapped_hidden, mapped_ids, mapped_weights);
 }
 
 void gpu_argmax_batch(
@@ -938,6 +1088,14 @@ void gpu_argmax_batch(
     int32_t* d_out_tokens, cudaStream_t stream
 ) {
     argmax_batch_kernel<<<batch_n, 1024, 0, stream>>>(d_logits_batch, vocab_size, d_out_tokens);
+}
+
+void gpu_deltanet_replay(const DeltaNetReplayPlan& plan, uint32_t kept, float eps,
+                         bool rev_conv, bool tiled_qk, bool swap_ba, cudaStream_t stream) {
+    if (plan.count) {
+        deltanet_replay_kernel<<<dim3(32u, plan.count), 256, 0, stream>>>(
+            plan, kept, eps, rev_conv, tiled_qk, swap_ba);
+    }
 }
 
 void gpu_deltanet_recurrence_batch(

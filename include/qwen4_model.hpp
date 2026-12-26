@@ -296,8 +296,10 @@ public:
     float    self_test_static_hot_expert();
     float    self_test_static_hot_iq4xs_expert();
     void     self_test_strike2_kernels();
-    float    self_test_deltanet_replay_rollback();
+    float    self_test_deltanet_replay_rollback(bool compare_pipeline = false);
     float    self_test_gpu_topk_sparse_verify();
+    void set_phase6_pipeline_control(bool enabled);
+    void check_router_stage(bool benchmark);
     float    self_test_fused_hc_kernel();
     float    self_test_k8v4_qsa();
     struct Dp4aPlan {
@@ -589,6 +591,10 @@ private:
     float*   d_batch_topk_wt_       = nullptr;
     float*   d_batch_logits_        = nullptr;
     int32_t* d_batch_argmax_        = nullptr;
+    int32_t* h_batch_argmax_        = nullptr;
+    int32_t* d_mapped_batch_argmax_ = nullptr;
+    bool phase6_pipeline_control_ = false;
+    void read_batch_argmax(int32_t* ids, uint32_t n);
 
     float*   h_batch_hidden_in_        = nullptr;
     int32_t* h_batch_topk_idx_         = nullptr;

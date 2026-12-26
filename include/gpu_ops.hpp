@@ -379,6 +379,13 @@ void gpu_mtp_moe_q4_K_fused(
     cudaStream_t   stream
 );
 
+// Fixed 256-expert, top-8 path. Host outputs become readable at the stage event.
+void gpu_router_top8_stage_batch(
+    const float* logits, const float* hidden, uint32_t hidden_dim, uint32_t batch_n,
+    int32_t* ids, float* weights, float* mapped_hidden, int32_t* mapped_ids,
+    float* mapped_weights, bool norm_topk_prob, cudaStream_t stream
+);
+
 void gpu_router_topk_softmax_batch(
     const float* d_logits_batch,
     uint32_t     num_experts,
@@ -407,6 +414,18 @@ void gpu_deltanet_conv_only(
     bool         rev_conv,
     cudaStream_t stream
 );
+
+// Captured by value in the rollback graph. No per-step pointer upload.
+struct DeltaNetReplayPlan {
+    static constexpr uint32_t capacity = 40;
+    struct Layer {
+        const float *pre_conv, *pre_ssm, *qkv, *ba, *conv_w, *a, *dt_bias;
+        float *conv, *ssm;
+    } layers[capacity];
+    uint32_t count;
+};
+void gpu_deltanet_replay(const DeltaNetReplayPlan& plan, uint32_t kept, float eps,
+                         bool rev_conv, bool tiled_qk, bool swap_ba, cudaStream_t stream);
 
 void gpu_deltanet_recurrence_batch(
     const float* d_qkv_conv_batch,
@@ -674,7 +693,8 @@ void gpu_deltanet_conv_tree_batch(
     uint32_t              batch_n,
     bool                  rev_conv,
     const VerifyTreeMeta* d_tree_meta,
-    cudaStream_t          stream
+    cudaStream_t          stream,
+    float*                d_replay_qkv = nullptr
 );
 
 void gpu_deltanet_recurrence_tree_batch(

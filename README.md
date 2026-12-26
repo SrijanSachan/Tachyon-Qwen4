@@ -8,11 +8,36 @@ Qwen4-Engine runs **Qwen4-35B-A3B** (`UD-Q3_K_XL`, approximately 28.3 GiB of wei
 
 * **Three-tier memory.** VRAM holds the 2.54 GiB backbone, 294 MiB DFlash2 drafter and a budgeted expert cache. Static placement is the default. Adaptive placement uses up to 512 MiB. The engine memory-maps 15.03 GiB of MoE experts in DDR5 and streams the 10.73 GiB PLE table from NVMe through a 256 MiB LRU cache.
 
-* **Exact Speculative Verification (`15/15 PASS`):** Uses **RadixArk DFlash2 (`Q8_0`, causal `B=6`, `~2.4 ms`)**, **2-stage GPU Top-K sparse verification** (`max_err = 0.00e+00`), **1-slot DeltaNet replay rollback** (`71.0 MiB`, `max_err = 0.00e+00`), **online `ReflexBandit` + `c_W`-calibrated drafting**, and an **exact 2-branch `T > 0` speculative tree** (`b1 = 0.00e+00`, `b2 = 0.00e+00`, `dist = 0.00e+00`).
+* **Exact Speculative Verification.** Uses **RadixArk DFlash2 (`Q8_0`, causal `B=6`, `~2.4 ms`)**, **2-stage GPU Top-K sparse verification** (`max_err = 0.00e+00`), **1-slot DeltaNet replay rollback** (`71.0 MiB`, `max_err = 0.00e+00`), **online `ReflexBandit` + `c_W`-calibrated drafting**, and an **exact 2-branch `T > 0` speculative tree** (`b1 = 0.00e+00`, `b2 = 0.00e+00`, `dist = 0.00e+00`).
 
 * **Ada `sm_89` Kernel & Scheduling Tuning:** 16B-aligned `Q8_0` SoA with inline `Q8_1` `__dp4a` (**`203–219 GB/s`** at `N=4`, `-44%` latency at `N=6`), Basalt-Ada style `hc_fused` (`0.00e+00` error), vectorized `Q6_K` LM head (`179–184 GB/s`), deterministic `rowtiled` AVX2 MoE, and configurable worker spin (600 microseconds by default) with idle parking between rounds.
 
 * **Single-Binary OpenAI API + Embedded Web Chat UI (`--serve`):** Native C++20 HTTP/SSE server (`cpp-httplib` + `nlohmann/json`) with automatic **multi-turn KV/DeltaNet prefix survival**, live **`FP16 ↔ k8v4`** KV switching, live **`8K–128K` Context Window slider** with automatic 6 GB VRAM protection, strict prompt-length validation, loopback-only CORS by default, collapsible `<think>` drawers, and a real-time `tok/s` HUD.
+
+## Phase 7 GPU pipeline and CPU synchronization
+
+For each of the 40 MoE layers, one CUDA kernel now routes the batch and stages the activations, expert IDs and weights for the CPU. One warp selects the top eight of 256 experts after softmax, breaking ties by lowest ID. The CPU still waits for the staging event before reading the mapped buffers. GPU experts can run during CPU expert execution. Other router shapes keep the separate kernels.
+
+The verifier writes winning token IDs directly to mapped host memory and synchronizes before reading them. DFlash2 skips the final hidden-state copy used by MTP. DeltaNet saves the projection and raw convolution inputs during verification. After a rejected draft, one kernel replays all 30 recurrent layers from the saved state, avoiding a 63.75 MiB device copy and the per-layer launches. Branch B keeps its separate restore path. The expert cache and device workspace sizes are unchanged.
+
+### Phase 7 vs. Phase 6
+
+The [four prompts](tools/cache-prompts.txt) ran in one Release process on the Ryzen 7 7435HS and RTX 4050 Laptop. The Phase 6 control uses the previous pipeline in the same executable. Both paths used the Phase 6 row scheduler, adaptive caching (350 experts, 511.7 MiB), 8K FP16 context, DFlash2, the same tuned DP4A and draft costs, 600 microseconds of spin and seed 42. Each path got one excluded warm-up, three timed 320-token greedy runs and a serial check per prompt. The starting pipeline alternated across prompts. Compare within this run because calibration and background load vary.
+
+| Prompt | Phase 6 tok/s | Phase 7 tok/s | Change | Phase 6 stage wait (ms/round) | Phase 7 stage wait (ms/round) |
+|---|---:|---:|---:|---:|---:|
+| C++ queue | 53.95 | 53.95 | 0.0% | 18.80 | 18.53 |
+| Bicycle logistics | 36.82 | 39.90 | +8.4% | 17.68 | 16.31 |
+| Short fiction | 36.30 | 37.05 | +2.1% | 16.65 | 16.05 |
+| Incident review | 52.06 | 52.29 | +0.4% | 19.53 | 18.90 |
+
+**Combined decode rose from 43.26 to 44.59 tok/s (+3.1%)** using 1,276 decoded tokens divided by the sum of the four median trials’ decode times. Total time including prefill fell from 41.34 to 40.43 seconds. Average CPU wait for GPU inputs across the four prompts fell from 18.17 to 17.45 ms per speculative round (-3.9%). Trial ranges overlapped for C++ and incident review.
+
+Math accounted for 76% of the 875 ms saved in decode. Its Phase 6 trials were 39.04, 36.82 and 36.80 tok/s. The other three prompts combined improved by 1.0%. A separate math run with Phase 6 going first measured 36.48 vs. 37.44 tok/s (+2.6%) with identical output. Its trial ranges overlapped and a fresh calibration changed draft widths. The direction repeated, but the size of the gain is uncertain.
+
+In isolated measurements, routing and staging six rows took 43.18 µs in Phase 6 and 21.46 µs in Phase 7. Replaying one through five retained tokens took 1.63–1.98 ms and 0.87–0.90 ms respectively. These tests measure repeated kernel launches and rollback graphs separately from full decoding.
+
+Both pipelines matched their serial verifiers and each other for all 1,280 generated tokens. Repeat runs agreed. Acceptance and cache swap counts matched per prompt. Minimum sampled CUDA free memory was 943 MiB for Phase 6 and 999 MiB for Phase 7, both above the 880 MiB WDDM guard. Sampling can miss short dips. The extended parity suite passed 12 fixed-width checks, three 160-token serial comparisons and the 258-token full vs. split prefill test. The [parity diagnostics](#2-reproducible-benchmarks-and-greedy-parity) still show differences against legacy decoding and between tuned DP4A and FP32. Verification parity compares speculative and serial paths with the same arithmetic and expert placement.
 
 ## Phase 6 CPU expert execution
 
@@ -177,27 +202,26 @@ Because **30 of Qwen4's 40 layers are Gated DeltaNet** (`O(1)` fixed state) and 
 
 *(Pass `--kv fp16 --no-dp4a` for 100% pure FP32-activation + FP16-KV execution.)*
 
-## Verification Suite (`15 / 15 PASS`)
+## Verification Suite
 
-Every launch (unless `--no-selftest` is passed) verifies kernel, rollback, I/O, and speculative math exactness:
+Startup self-tests cover kernels, rollback, I/O and speculative decoding. The following DFlash2 run also checks the new router and mapped token IDs. Use `--no-selftest` to skip startup checks.
 
 ```
-[SelfTest] GPU Static IQ3_S Expert              : PASS (max_err=3.09e-05)
-[SelfTest] GPU Static IQ4_XS Expert             : PASS (max_err=2.91e-05)
-[SelfTest] CPU AVX2 Batch MoE N=3               : PASS (blk.0=2.91e-11 | blk.24=1.46e-11)
-[SelfTest] Strike #2 GPU Kernels (B=3)          : PASS (q8_soa=2.24e-08 hc_mix=0.00e+00 shexp=0.00e+00 q6k=2.61e-08)
-[SelfTest] Strike #2 GPU Kernels (B=6)          : PASS (hc_mix=0.00e+00 shexp=0.00e+00)
-[SelfTest] Q8_0 SoA dp4a vs FP32                : PASS (rel=3.24e-03 | N=4 203-219 GB/s)
-[SelfTest] Fused HC Kernel                      : PASS (max_err=0.00e+00)
-[SelfTest] k8v4 QSA Attention                   : PASS (max_err=1.36e-02)
-[SelfTest] SuffixMatcher Longest-Match          : PASS
+[SelfTest] GPU Static IQ3_S Expert: max_err=3.45e-05
+[SelfTest] GPU Static IQ4_XS Expert: max_err=2.91e-05
+[SelfTest] Strike #2 GPU Kernels       : q8_soa_fp32=2.24e-08 hc_mix=0.00e+00 shexp=0.00e+00 q6k_batch=2.61e-08 q6k_idx=2.24e-08
+[SelfTest] Strike #2 GPU Kernels (B=6) : hc_mix=0.00e+00 shexp=0.00e+00
+[SelfTest] Router + mapped MoE inputs widths=1..6 norm=off/on bitwise=PASS
+[SelfTest] Q8_0 SoA dp4a vs FP32      : PASS (rel=3.56e-03 | active=tuned)
+[SelfTest] Fused HC Kernel              : PASS (max_err=0.00e+00)
+[SelfTest] k8v4 QSA Attention           : PASS (max_err=1.36e-02)
+[SelfTest] SuffixMatcher Longest-Match  : PASS
 [SelfTest] ReflexBandit Absorbing-Refusal Guard : PASS
-[SelfTest] Direct Win32 PLE (NO_BUFFERING)      : PASS
-[SelfTest] Multi-Turn Prefix Survival           : PASS (ref=248068 mt=248068 pos=16/16)
-[SelfTest] DeltaNet 1-Slot Replay Rollback      : PASS (max_err=0.00e+00)
-[SelfTest] GPU Top-K Sparse Verify              : PASS (max_err=0.00e+00)
-[SelfTest] 2-Branch Tree Exactness              : PASS (b1=0.00e+00/0.00e+00 b2=0.00e+00/0.00e+00 dist=0.00e+00)
-
+[SelfTest] Direct Win32 PLE (NO_BUFFERING): PASS
+[SelfTest] Multi-Turn Prefix Survival     : PASS (ref=248068 mt=248068 pos=16/16)
+[SelfTest] DeltaNet 1-Slot Replay Rollback : PASS (max_err=0.00e+00)
+[SelfTest] GPU Top-K Sparse Verify         : PASS (max_err=0.00e+00)
+[SelfTest] 2-Branch Tree Exactness       : PASS (b1=0.00e+00/0.00e+00 b2=0.00e+00/0.00e+00 dist=0.00e+00)
 ```
 
 ## Building (Windows 11 / MSVC + CUDA)
@@ -241,7 +265,7 @@ Run these from the repository root to reuse the same local expert profile. Keep 
 .\build\Release\qwen4_test.exe --bench-core --ctx 8192 --drafter dflash2 --kv fp16 --no-dp4a --moe-sched row --spin-us 600 --bench-seed 42 --bench-runs 5 --bench-tokens 160
 ~~~
 
-Each configuration gets one excluded full-length warm-up, then five timed runs by default. The run count must be odd from 1 through 31. The token cap is 2 through 160 including the first prediction, or up to 1024 with `--bench-cache`, `--bench-phase5` or `--bench-phase6`. Shorter workloads keep their own smaller limits. The sampling RNG restarts at the same seed for each trial. Different policies can consume different random draws and timing-dependent controllers can select different widths.
+Each configuration gets one excluded full-length warm-up, then five timed runs by default. The run count must be odd from 1 through 31. The token cap is 2 through 160 including the first prediction, or up to 1024 with `--bench-cache`, `--bench-phase5`, `--bench-phase6` or `--bench-phase7`. Shorter workloads keep their own smaller limits. The sampling RNG restarts at the same seed for each trial. Different policies can consume different random draws and timing-dependent controllers can select different widths.
 
 The output gives all measured wall-clock decode rates, their median and the nearest-rank p95 of **run-average milliseconds per decoded token**. With five runs p95 is the slowest trial. The detailed counters, engine rate and time to first token (TTFT) come from the median-throughput trial. TTFT includes tokenization, reset and prefill. Decode excludes the first prediction and includes final GPU synchronization. Startup timing includes enabled self-tests. Warm-ups do not flush OS or device caches. Treat these as warm measurements.
 
@@ -259,6 +283,16 @@ $cacheArgs = @('--ctx', '8192', '--drafter', 'dflash2', '--kv', 'fp16', '--moe-s
 Adaptive mode caps expert weights at 512 MiB or the smaller requested or available budget. The top 80% or more of each format's initial slots stay resident. The remaining slots can be overwritten in place, preserving CUDA Graph addresses. The CPU tracks committed routes, including prefill and the accepted branch of a speculative tree. It halves scores at every update. A candidate must beat a resident by at least three hits. Uploads per update are limited to 24 MiB for IQ3_S and 8 MiB for IQ4_XS. A new conversation restores the original placement. Continued turns retain their history. Model reset time includes restoring modified slots.
 
 Drafts stop at cache boundaries so the serial control and speculative verifier use the same expert placement at each position. The parity suite also compares one 258-token prefill with a 31+227 split. The adaptive hit counter includes committed inputs only and scores the original map on those same routes. The older per-layer hit counters include speculative rows. Placement can change the generated text because CPU and GPU experts use different arithmetic.
+
+**Compare the Phase 6 and Phase 7 GPU pipelines**
+
+~~~powershell
+.\build\Release\qwen4_test.exe --bench-phase7 tools/cache-prompts.txt --ctx 8192 --drafter dflash2 --kv fp16 --moe-sched row --hot-cap-mib 512 --spin-us 600 --bench-seed 42 --bench-runs 3 --bench-tokens 320
+~~~
+
+Use a populated `hot_freq_qwen4.bin` and leave self-tests enabled. The command selects adaptive caching for both paths and rebuilds CUDA graphs during warm-up when switching pipelines. It checks the router and staged inputs bit for bit at widths 1–6 with normalization on and off. It also compares every byte of the restored DeltaNet state after retaining one through five tokens. Greedy repeat, serial or cross-phase mismatches fail the comparison.
+
+The `[GPU]` line reports host timings in milliseconds per speculative round. `stage_wait` is the total CPU wait for the layer staging events. `graph_launch` measures submission time and `lm_sync` includes waiting for token IDs and making acceptance decisions. The timings overlap with work on the GPU. Use wall-clock decode for throughput comparisons.
 
 **Compare Phase 5 and Phase 6 CPU expert execution**
 
@@ -374,7 +408,7 @@ The full suite repeats each workload, then continues into chat as before. Use a 
 
 * `--adaptive-cache` (opt-in, 512 MiB maximum) and `--hot-cap-mib <N>` (limit GPU expert weights in either mode)
 
-* `--bench-core`, `--bench-parity`, `--bench-cache FILE`, `--bench-phase5 FILE`, `--bench-phase6 FILE`, `--bench-runs <N>`, `--bench-tokens <N>`, `--bench-seed <N>`
+* `--bench-core`, `--bench-parity`, `--bench-cache FILE`, `--bench-phase5 FILE`, `--bench-phase6 FILE`, `--bench-phase7 FILE`, `--bench-runs <N>`, `--bench-tokens <N>`, `--bench-seed <N>`
 
 * `--large-pages` · `--large-pages-gib <F>` (default `9.5`) · `--bench`
 
