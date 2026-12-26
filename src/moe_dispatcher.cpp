@@ -476,6 +476,68 @@ inline void vec_dot_iq4_xs_q8_K_m1_2rows(
     out1 = hsum256_ps(sum1);
 }
 
+// Q4_K stores four low six-bit scales and minima plus the two high
+// bits for the other four in the first eight bytes. Decode four fields
+// per word, then multiply each minimum by its two adjacent Q8_K sums.
+struct Q4Fields {
+    uint8_t scales[8];
+    __m256i minima;
+};
+
+__forceinline Q4Fields unpack_q4_fields(const uint8_t* src) noexcept {
+    uint32_t a, b, c;
+    std::memcpy(&a, src, 4);
+    std::memcpy(&b, src + 4, 4);
+    std::memcpy(&c, src + 8, 4);
+    const uint32_t low = a & 0x3f3f3f3fu;
+    const uint32_t high = (c & 0x0f0f0f0fu) | ((a >> 2) & 0x30303030u);
+    Q4Fields result;
+    std::memcpy(result.scales, &low, 4);
+    std::memcpy(result.scales + 4, &high, 4);
+    const uint32_t upper = ((c >> 4) & 0x0f0f0f0fu) | ((b >> 2) & 0x30303030u);
+    const __m128i mins = _mm_set_epi32(0, 0, upper, b & 0x3f3f3f3fu);
+    result.minima = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(mins, mins));
+    return result;
+}
+
+// Specialize the common 512-wide down projection. Stream each weight
+// block once for the full group and keep the Phase 5 FP accumulation order.
+template<int M>
+__forceinline void down_q4_512(const uint8_t* row, const BlockQ8K* const* y, float* dst) noexcept {
+    __m256 sums[M]{};
+    float mins[M]{};
+    const auto mask = _mm256_set1_epi8(15);
+    for (int b = 0; b < 2; ++b) {
+        const uint8_t* block = row + 144 * b;
+        const auto fields = unpack_q4_fields(block + 4);
+        const float scale = fp16_to_fp32_f16c(block);
+        const float offset = fp16_to_fp32_f16c(block + 2);
+        __m256i dots[M]{};
+        for (int j = 0; j < 4; ++j) {
+            const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 16 + 32 * j));
+            const auto lo = _mm256_and_si256(q, mask);
+            const auto hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), mask);
+            const auto sl = _mm256_set1_epi16(fields.scales[2*j]);
+            const auto sh = _mm256_set1_epi16(fields.scales[2*j + 1]);
+            for (int t = 0; t < M; ++t) {
+                const auto* act = reinterpret_cast<const __m256i*>(y[t][b].qs + 64 * j);
+                const auto l = _mm256_maddubs_epi16(lo, _mm256_loadu_si256(act));
+                const auto h = _mm256_maddubs_epi16(hi, _mm256_loadu_si256(act + 1));
+                dots[t] = _mm256_add_epi32(dots[t], _mm256_add_epi32(_mm256_madd_epi16(l, sl),
+                                                                     _mm256_madd_epi16(h, sh)));
+            }
+        }
+        for (int t = 0; t < M; ++t) {
+            const auto& act = y[t][b];
+            const auto bs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(act.bsums));
+            const int sm = hsum256_epi32(_mm256_madd_epi16(fields.minima, bs));
+            mins[t] += (offset * act.d) * static_cast<float>(sm);
+            sums[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots[t]), _mm256_set1_ps(scale * act.d), sums[t]);
+        }
+    }
+    for (int t = 0; t < M; ++t) dst[t] = hsum256_ps(sums[t]) - mins[t];
+}
+
 // System 2C: 2-row-unrolled register-pinned Q4_K kernel for m == 1 (all 40 layers' down_exps)
 // Uses precomputed y0[b].bsums pair sums so they are computed once per expert instead of 2048x.
 inline void vec_dot_q4_K_q8_K_m1_2rows(
@@ -1189,6 +1251,22 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
     float*                 out_accum_batch,
     PassTimings*           out_timings
 ) {
+    const auto mode = sched_mode_ == MoESchedMode::Auto ? default_sched_mode() : sched_mode_;
+    if (mode == MoESchedMode::Phase5Row)
+        return run_row_tiles<false>(weights, hidden_in_batch, indices_batch, weights_batch, n_tokens, out_accum_batch, out_timings);
+    return run_row_tiles<true>(weights, hidden_in_batch, indices_batch, weights_batch, n_tokens, out_accum_batch, out_timings);
+}
+
+template<bool Pipeline>
+BatchMoEStats MoEDispatcher::run_row_tiles(
+    const LayerMoEWeights& weights,
+    const float*           hidden_in_batch,
+    const int32_t*         indices_batch,
+    const float*           weights_batch,
+    uint32_t               n_tokens,
+    float*                 out_accum_batch,
+    PassTimings*           out_timings
+) {
     BatchMoEStats stats{};
     if (n_tokens == 0 || !weights.gate_exps || !weights.up_exps || !weights.down_exps) {
         return stats;
@@ -1343,9 +1421,13 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
 
     const uint32_t        n_halves   = use_fused_half ? (F / 256u) : 1u;
     const uint32_t        total_work = num_tasks * n_halves;
-    std::atomic<uint32_t> next_work{0};
+    alignas(64) std::atomic<uint32_t> next_work{0};
+    // Each producer writes one disjoint Q8_K block per routed token. A release
+    // sequence on this counter publishes all halves to every down-row reader.
+    struct alignas(64) Completion { std::atomic<uint32_t> blocks{}; };
+    Completion ready[Pipeline ? 64 : 1];
 
-    // 3. Single fused parallel_run with spin barrier + L1-fused half-expert work-stealing
+    // Workers that exhaust the gate/up queue can immediately consume complete experts.
     pool_.parallel_run([&](size_t tid, size_t nthreads) {
         std::chrono::steady_clock::time_point tp0, tp1, tp2;
         if (out_timings && tid == 0) {
@@ -1355,6 +1437,14 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
         if (use_fused_half) {
             // --- Fused Half-Expert Pass 1: 256-row Gate + Up + SwiGLU + In-L1 Q8_K quantize ---
             alignas(64) float g_tile[256][8];
+            // One contiguous KiB for the common single-token case, instead
+            // of touching one float in every 32-byte row of the shared tile.
+            alignas(64) float single_gate[256];
+            const bool compact = Pipeline && fast_g && fast_u && g->dtype == u->dtype &&
+                                 (g->dtype == GGML_TYPE_IQ3_S || g->dtype == GGML_TYPE_IQ4_XS);
+            auto gate_one = [&](size_t row) -> float& {
+                return compact ? single_gate[row] : g_tile[row][0];
+            };
             alignas(64) float swiglu_256[8][256];
             const int n_blk = static_cast<int>(H / 256u);
 
@@ -1392,7 +1482,7 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
                         vec_dot_iq3_s_q8_K_m1_2rows(
                             gp + (r_begin + i) * g->nb[1],
                             gp + (r_begin + i + 1u) * g->nb[1],
-                            yg_ptrs[0], n_blk, g_tile[i][0], g_tile[i + 1u][0]
+                            yg_ptrs[0], n_blk, gate_one(i), gate_one(i + 1u)
                         );
                     }
                 } else if (m == 1 && fast_g && g->dtype == GGML_TYPE_IQ4_XS) {
@@ -1403,7 +1493,7 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
                         vec_dot_iq4_xs_q8_K_m1_2rows(
                             gp + (r_begin + i) * g->nb[1],
                             gp + (r_begin + i + 1u) * g->nb[1],
-                            yg_ptrs[0], n_blk, g_tile[i][0], g_tile[i + 1u][0]
+                            yg_ptrs[0], n_blk, gate_one(i), gate_one(i + 1u)
                         );
                     }
                 } else {
@@ -1432,8 +1522,8 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
                             up + (r_begin + i + 1u) * u->nb[1],
                             yu_ptrs[0], n_blk, u0, u1
                         );
-                        const float g0 = g_tile[i][0];
-                        const float g1 = g_tile[i + 1u][0];
+                        const float g0 = gate_one(i);
+                        const float g1 = gate_one(i + 1u);
                         swiglu_256[0][i]      = (g0 / (1.0f + std::exp(-g0))) * u0;
                         swiglu_256[0][i + 1u] = (g1 / (1.0f + std::exp(-g1))) * u1;
                     }
@@ -1448,8 +1538,8 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
                             up + (r_begin + i + 1u) * u->nb[1],
                             yu_ptrs[0], n_blk, u0, u1
                         );
-                        const float g0 = g_tile[i][0];
-                        const float g1 = g_tile[i + 1u][0];
+                        const float g0 = gate_one(i);
+                        const float g1 = gate_one(i + 1u);
                         swiglu_256[0][i]      = (g0 / (1.0f + std::exp(-g0))) * u0;
                         swiglu_256[0][i + 1u] = (g1 / (1.0f + std::exp(-g1))) * u1;
                     }
@@ -1479,8 +1569,9 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
                                      + static_cast<size_t>(half) * sizeof(BlockQ8K);
                     qd_traits->from_float(swiglu_256[j], dst_blk, 256);
                 }
+                if constexpr (Pipeline) ready[idx].blocks.fetch_add(1, std::memory_order_release);
             }
-            pool_.barrier();
+            if constexpr (!Pipeline) pool_.barrier();
         } else {
             // --- Fallback Pass 1 + Pass 2 for non-Q8_K or unusual F ---
             {
@@ -1579,6 +1670,17 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
                 const size_t      eid = static_cast<size_t>(tk.expert_id);
                 const uint8_t*    dp  = d_base_ptr + eid * d->nb[2];
 
+                if constexpr (Pipeline) {
+                    if (use_fused_half) {
+                        while (ready[idx].blocks.load(std::memory_order_acquire) != n_halves)
+                            _mm_pause();
+                    }
+                    // Prime the next disjoint weight stream across expert boundaries.
+                    if (idx + 1 < num_tasks && r_len) {
+                        const auto* next = d_base_ptr + size_t(tasks[idx + 1].expert_id) * d->nb[2] + r_begin * d->nb[1];
+                        _mm_prefetch(reinterpret_cast<const char*>(next), _MM_HINT_T0);
+                    }
+                }
                 const BlockQ8K* yd_ptrs[8];
                 const uint8_t*  yd_raw[8];
                 for (int j = 0; j < m; ++j) {
@@ -1586,6 +1688,31 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
                     yd_ptrs[j] = reinterpret_cast<const BlockQ8K*>(yd_raw[j]);
                 }
 
+                if constexpr (Pipeline) {
+                    if (fast_d && d->dtype == GGML_TYPE_Q4_K && F == 512 && m <= 4) {
+                        const auto project = [&]<int M>() {
+                            float* outputs[M];
+                            for (int j = 0; j < M; ++j)
+                                outputs[j] = use_local_down ? local_down[tk.eval_id[j]]
+                                    : batch_down_out_.data() + size_t(tk.eval_id[j]) * H + r_begin;
+                            for (size_t i = 0; i < r_len; ++i) {
+                                const auto* row = dp + (r_begin + i) * d->nb[1];
+                                if (i + 8 < r_len)
+                                    _mm_prefetch(reinterpret_cast<const char*>(row + 8 * d->nb[1]), _MM_HINT_T0);
+                                float dv[M];
+                                down_q4_512<M>(row, yd_ptrs, dv);
+                                for (int j = 0; j < M; ++j) outputs[j][i] = dv[j];
+                            }
+                        };
+                        switch (m) {
+                            case 1: project.template operator()<1>(); break;
+                            case 2: project.template operator()<2>(); break;
+                            case 3: project.template operator()<3>(); break;
+                            case 4: project.template operator()<4>(); break;
+                        }
+                        continue;
+                    }
+                }
                 if (m == 1 && fast_d && d->dtype == GGML_TYPE_Q4_K && F <= 2048) {
                     const int       n_blk = static_cast<int>(F / 256);
                     const BlockQ8K* y0    = yd_ptrs[0];
@@ -1637,7 +1764,22 @@ BatchMoEStats MoEDispatcher::run_cpu_experts_batch_rowtiled(
 
             for (uint32_t t = 0; t < n_tokens; ++t) {
                 float* dst = out_accum_batch + static_cast<size_t>(t) * H;
-                for (size_t i = 0; i < r_len; ++i) {
+                size_t i = 0;
+                if constexpr (Pipeline) {
+                    // Vectorize across independent output coordinates. Do not
+                    // contract mul/add or reorder the router's top-k terms.
+                    for (; i + 8 <= r_len; i += 8) {
+                        __m256 acc = _mm256_setzero_ps();
+                        for (uint32_t k = 0; k < K; ++k) {
+                            const size_t ev = size_t(t) * K + k;
+                            if (uint32_t(indices_batch[ev]) >= 256 || (do_tail_skip && skip_mask[ev])) continue;
+                            const float* row = use_local_down ? local_down[ev] : batch_down_out_.data() + ev * H + r_begin;
+                            acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(weights_batch[ev]), _mm256_loadu_ps(row + i)));
+                        }
+                        _mm256_storeu_ps(dst + r_begin + i, acc);
+                    }
+                }
+                for (; i < r_len; ++i) {
                     const size_t r = r_begin + i;
                     float acc = 0.0f;
                     for (uint32_t k = 0; k < K; ++k) {

@@ -125,6 +125,7 @@ enum class MoESchedMode : uint8_t {
     Auto     = 0,
     RowTiled = 1,
     L1Fused  = 2,
+    Phase5Row = 3, // benchmark control with the original global barrier
 };
 
 struct PassTimings {
@@ -218,6 +219,10 @@ public:
     );
 
 private:
+    template<bool Pipeline>
+    BatchMoEStats run_row_tiles(const LayerMoEWeights&, const float*, const int32_t*,
+                                const float*, uint32_t, float*, PassTimings*);
+
     void compute_cold_experts_avx2(
         const LayerMoEWeights&      weights,
         const float*                hidden_in,

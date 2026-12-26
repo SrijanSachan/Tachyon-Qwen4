@@ -14,6 +14,25 @@ Qwen4-Engine runs **Qwen4-35B-A3B** (`UD-Q3_K_XL`, approximately 28.3 GiB of wei
 
 * **Single-Binary OpenAI API + Embedded Web Chat UI (`--serve`):** Native C++20 HTTP/SSE server (`cpp-httplib` + `nlohmann/json`) with automatic **multi-turn KV/DeltaNet prefix survival**, live **`FP16 ↔ k8v4`** KV switching, live **`8K–128K` Context Window slider** with automatic 6 GB VRAM protection, strict prompt-length validation, loopback-only CORS by default, collapsible `<think>` drawers, and a real-time `tok/s` HUD.
 
+## Phase 6 CPU expert execution
+
+The default row-tiled scheduler now lets a worker start the down projection for a ready expert while other workers finish gate and up projections. Each expert publishes its quantized blocks with an atomic counter. A compact single-token gate buffer, a specialized AVX2 Q4_K down projection for 512-wide experts shared by one to four tokens, and vectorized router reduction preserve the original accumulation order. The alternative L1 scheduler is unchanged.
+
+### Phase 6 vs. Phase 5
+
+The [four prompts](tools/cache-prompts.txt) ran in one Release process on the Ryzen 7 7435HS and RTX 4050 Laptop. Both schedulers used Phase 5 adaptive caching (350 experts, 511.7 MiB), an 8K FP16 context, tuned DP4A for both groups, DFlash2, 600 microseconds of spin and seed 42. Each prompt had one warm-up and three timed 320-token greedy runs per scheduler, alternating scheduler order across prompts. The Phase 5 control uses the previous row-tiled implementation with its global barrier. Compare within this run because calibration and system load vary across sessions.
+
+| Prompt | Phase 5 tok/s | Phase 6 tok/s | Change | Phase 5 CPU MoE ms/round | Phase 6 CPU MoE ms/round |
+|---|---:|---:|---:|---:|---:|
+| C++ queue | 52.31 | 53.07 | +1.5% | 40.68 | 38.75 |
+| Bicycle logistics | 36.67 | 37.77 | +3.0% | 37.05 | 34.52 |
+| Short fiction | 34.31 | 35.80 | +4.3% | 36.64 | 33.64 |
+| Incident review | 47.68 | 48.91 | +2.6% | 52.48 | 49.56 |
+
+**Combined decode rose from 41.45 to 42.69 tok/s (+3.0%)** using 1,276 decoded tokens divided by summed decode time from the median trials. Including prefill, total time fell from 43.52 to 42.08 seconds. The unweighted mean CPU MoE time per round fell 6.2%. Incident review trial ranges overlapped (44.50 to 48.63 versus 42.60 to 50.07 tok/s), so that individual gain is uncertain.
+
+Eight alternating three-token CPU sweeps per scheduler reduced mean 40-layer time from 29.52 to 27.24 ms. Effective weight throughput increased from 29.90 to 32.40 GB/s (+8.4%). All 240 layer and width checks matched bit for bit. Both schedulers matched their serial controls and produced identical token IDs across phases on all four prompts. Minimum sampled CUDA headroom was 1,000 MiB in both arms, above the 880 MiB benchmark guard. Samples cannot rule out shorter dips.
+
 ## Adaptive GPU expert cache
 
 Static placement remains the default. Add `--adaptive-cache` to chat or `--serve` with a populated `hot_freq_qwen4.bin` in the working directory. Use `/savehot` after a representative chat session to save a profile.
@@ -222,7 +241,7 @@ Run these from the repository root to reuse the same local expert profile. Keep 
 .\build\Release\qwen4_test.exe --bench-core --ctx 8192 --drafter dflash2 --kv fp16 --no-dp4a --moe-sched row --spin-us 600 --bench-seed 42 --bench-runs 5 --bench-tokens 160
 ~~~
 
-Each configuration gets one excluded full-length warm-up, then five timed runs by default. The run count must be odd from 1 through 31. The token cap is 2 through 160 including the first prediction, or up to 1024 with `--bench-cache` or `--bench-phase5`. Shorter workloads keep their own smaller limits. The sampling RNG restarts at the same seed for each trial. Different policies can consume different random draws and timing-dependent controllers can select different widths.
+Each configuration gets one excluded full-length warm-up, then five timed runs by default. The run count must be odd from 1 through 31. The token cap is 2 through 160 including the first prediction, or up to 1024 with `--bench-cache`, `--bench-phase5` or `--bench-phase6`. Shorter workloads keep their own smaller limits. The sampling RNG restarts at the same seed for each trial. Different policies can consume different random draws and timing-dependent controllers can select different widths.
 
 The output gives all measured wall-clock decode rates, their median and the nearest-rank p95 of **run-average milliseconds per decoded token**. With five runs p95 is the slowest trial. The detailed counters, engine rate and time to first token (TTFT) come from the median-throughput trial. TTFT includes tokenization, reset and prefill. Decode excludes the first prediction and includes final GPU synchronization. Startup timing includes enabled self-tests. Warm-ups do not flush OS or device caches. Treat these as warm measurements.
 
@@ -240,6 +259,16 @@ $cacheArgs = @('--ctx', '8192', '--drafter', 'dflash2', '--kv', 'fp16', '--moe-s
 Adaptive mode caps expert weights at 512 MiB or the smaller requested or available budget. The top 80% or more of each format's initial slots stay resident. The remaining slots can be overwritten in place, preserving CUDA Graph addresses. The CPU tracks committed routes, including prefill and the accepted branch of a speculative tree. It halves scores at every update. A candidate must beat a resident by at least three hits. Uploads per update are limited to 24 MiB for IQ3_S and 8 MiB for IQ4_XS. A new conversation restores the original placement. Continued turns retain their history. Model reset time includes restoring modified slots.
 
 Drafts stop at cache boundaries so the serial control and speculative verifier use the same expert placement at each position. The parity suite also compares one 258-token prefill with a 31+227 split. The adaptive hit counter includes committed inputs only and scores the original map on those same routes. The older per-layer hit counters include speculative rows. Placement can change the generated text because CPU and GPU experts use different arithmetic.
+
+**Compare Phase 5 and Phase 6 CPU expert execution**
+
+~~~powershell
+.\build\Release\qwen4_test.exe --bench-phase6 tools/cache-prompts.txt --ctx 8192 --drafter dflash2 --kv fp16 --moe-sched row --hot-cap-mib 512 --spin-us 600 --bench-seed 42 --bench-runs 3 --bench-tokens 320
+~~~
+
+Use a populated `hot_freq_qwen4.bin` and leave startup self-tests enabled. The command selects adaptive caching for both schedulers and alternates their order across prompts. It uses one process and one set of draft-cost and DP4A calibrations. Each scheduler gets an excluded warm-up, repeated greedy trials and a separate serial check. A mismatch against either serial control or between the two output sequences fails the benchmark. The cache comparison commands below use the current CPU scheduler for both policies.
+
+The CPU probe compares output bits at widths 1 through 6 for each layer. It then times eight alternating sweeps per scheduler with three input tokens. Logical GB/s counts one gate, up and down weight tensor slice per unique CPU expert per layer, divided by elapsed time. It does not measure physical DRAM traffic. Pass timings come from worker zero. Workers can be on different passes simultaneously, so use total CPU MoE time for comparisons.
 
 **Compare Phase 4 and Phase 5 on longer prompts**
 
@@ -345,7 +374,7 @@ The full suite repeats each workload, then continues into chat as before. Use a 
 
 * `--adaptive-cache` (opt-in, 512 MiB maximum) and `--hot-cap-mib <N>` (limit GPU expert weights in either mode)
 
-* `--bench-core`, `--bench-parity`, `--bench-cache FILE`, `--bench-phase5 FILE`, `--bench-runs <N>`, `--bench-tokens <N>`, `--bench-seed <N>`
+* `--bench-core`, `--bench-parity`, `--bench-cache FILE`, `--bench-phase5 FILE`, `--bench-phase6 FILE`, `--bench-runs <N>`, `--bench-tokens <N>`, `--bench-seed <N>`
 
 * `--large-pages` · `--large-pages-gib <F>` (default `9.5`) · `--bench`
 

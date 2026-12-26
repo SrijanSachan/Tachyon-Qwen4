@@ -84,7 +84,7 @@ struct BenchRun {
 };
 
 qwen4::MoESchedMode probe_hardware_roofline(
-    const qwen4::TierLoader& loader, qwen4::PhysicalCorePool& pool, qwen4::MoESchedMode requested_mode
+    const qwen4::TierLoader& loader, qwen4::PhysicalCorePool& pool, qwen4::MoESchedMode requested_mode, bool compare_moe
 ) {
     // 1. Measure raw RTX 4050 VRAM read bandwidth directly on Tier-1 output.weight (~417 MB, >> 24 MB L2)
     double vram_gbs = 0.0;
@@ -320,6 +320,52 @@ qwen4::MoESchedMode probe_hardware_roofline(
                 disp.run_cpu_experts_batch(w, x.data(), idx3, wt3, 3, y.data());
             }
 
+            // Nonuniform weights exercise router rounding. Compare every output
+            // bit and alternate order on identical mapped expert rows.
+            if (compare_moe) {
+                constexpr int sweeps = 8;
+                constexpr int width = 2048;
+                std::vector<float> inputs(6 * width), baseline(inputs.size()), candidate(inputs.size());
+                int32_t ids[48];
+                float router[48];
+                for (int t = 0; t < 6; ++t) {
+                    for (int j = 0; j < width; ++j)
+                        inputs[t * width + j] = 0.08f * std::sin(float(j * (t + 1) + t) * 0.071f);
+                    for (int k = 0; k < 8; ++k) {
+                        // Vary expert sharing from one to six, including GPU-filtered routes.
+                        ids[8*t+k] = (k < 6 && t <= k) ? k : (k == 7 ? -1 : 64 + t * 8 + k);
+                        router[8*t+k] = (8 - k) / 36.f;
+                    }
+                }
+                for (const auto& w : all_w) {
+                    for (uint32_t n = 1; n <= 6; ++n) {
+                        disp.set_sched_mode(qwen4::MoESchedMode::Phase5Row);
+                        disp.run_cpu_experts_batch(w, inputs.data(), ids, router, n, baseline.data());
+                        disp.set_sched_mode(qwen4::MoESchedMode::RowTiled);
+                        disp.run_cpu_experts_batch(w, inputs.data(), ids, router, n, candidate.data());
+                        if (std::memcmp(candidate.data(), baseline.data(), n * width * sizeof(float)))
+                            throw std::runtime_error("Phase 6 MoE bitwise mismatch at width " + std::to_string(n));
+                    }
+                }
+                double ms[2]{};
+                uint64_t bytes = 0;
+                for (int trial = 0; trial < sweeps; ++trial) {
+                    for (int pass = 0; pass < 2; ++pass) {
+                        const int mode = (trial + pass) % 2;
+                        disp.set_sched_mode(mode ? qwen4::MoESchedMode::RowTiled : qwen4::MoESchedMode::Phase5Row);
+                        const auto start = std::chrono::steady_clock::now();
+                        for (const auto& w : all_w) {
+                            const auto st = disp.run_cpu_experts_batch(w, inputs.data(), idx3, router, 3, y.data());
+                            if (!trial && !pass) bytes += st.unique_experts_eval *
+                                (w.gate_exps->nb[2] + w.up_exps->nb[2] + w.down_exps->nb[2]);
+                        }
+                        ms[mode] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                    }
+                }
+                std::printf("[MoE] layers=%zu widths=1..6 bitwise=PASS N=3 phase5=%.3fms %.2fGB/s phase6=%.3fms %.2fGB/s (logical weights)\n",
+                            all_w.size(), ms[0]/sweeps, bytes*sweeps*1e-6/ms[0], ms[1]/sweeps, bytes*sweeps*1e-6/ms[1]);
+                disp.set_sched_mode(qwen4::MoESchedMode::Auto);
+            }
             constexpr int kSweeps = 3;
             double total_p1_us = 0.0, total_p2_us = 0.0;
             double l023_us = 0.0, l2439_us = 0.0;
@@ -1127,7 +1173,7 @@ int main(int argc, char** argv) {
         bool        run_bench        = false;
         bool        parity_only      = false;
         std::string cache_prompts;
-        bool compare_phases = false;
+        bool compare_phases = false, compare_moe = false;
         bool        bench_core       = false;
         bool        adaptive_cache   = false;
         uint32_t    hot_cap_mib = 1050;
@@ -1155,7 +1201,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--help" || arg == "-h") {
-                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench | --bench-core | --bench-parity | --bench-cache FILE | --bench-phase5 FILE] [--bench-runs odd-1..31] [--bench-tokens 2..160 (cache: 2..1024)] [--bench-seed N] [--serve] [--host ADDR] [--port N] [--cors-origin ORIGIN] [--no-selftest] [--no-dp4a] [--hot-cap-mib N] [--adaptive-cache] [--spin-us N] [--moe-sched auto|l1|row] [--large-pages] [--large-pages-gib F] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
+                std::printf("Usage: qwen4_test.exe [shard1.gguf] [--bench | --bench-core | --bench-parity | --bench-cache FILE | --bench-phase5 FILE | --bench-phase6 FILE] [--bench-runs odd-1..31] [--bench-tokens 2..160 (cache: 2..1024)] [--bench-seed N] [--serve] [--host ADDR] [--port N] [--cors-origin ORIGIN] [--no-selftest] [--no-dp4a] [--hot-cap-mib N] [--adaptive-cache] [--spin-us N] [--moe-sched auto|l1|row] [--large-pages] [--large-pages-gib F] [--ctx N] [--drafter mtp|dflash2] [--kv fp16|k8v4] [--dflash2-path PATH] [--test-dflash2] [--help]\n");
                 return 0;
             } else if (arg == "--bench-runs" || arg == "--bench-tokens" || arg == "--bench-seed" || arg == "--hot-cap-mib") {
                 if (++i >= argc) throw std::invalid_argument("missing benchmark argument");
@@ -1172,9 +1218,10 @@ int main(int argc, char** argv) {
                 else bench_seed = n;
             } else if (arg == "--adaptive-cache") {
                 adaptive_cache = true;
-            } else if (arg == "--bench-cache" || arg == "--bench-phase5") {
+            } else if (arg == "--bench-cache" || arg == "--bench-phase5" || arg == "--bench-phase6") {
                 if (!cache_prompts.empty()) throw std::invalid_argument("choose one cache comparison");
                 compare_phases = arg == "--bench-phase5";
+                compare_moe = arg == "--bench-phase6";
                 if (++i >= argc || !*argv[i]) throw std::invalid_argument("missing cache prompt file");
                 cache_prompts = argv[i];
             } else if (arg == "--bench-core") {
@@ -1228,6 +1275,8 @@ int main(int argc, char** argv) {
         }
 
         if (!cache_prompts.empty()) {
+            if (compare_moe && moe_sched != qwen4::MoESchedMode::RowTiled)
+                throw std::invalid_argument("--bench-phase6 requires --moe-sched row");
             if (run_bench || run_serve || adaptive_cache)
                 throw std::invalid_argument("cache comparison selects both modes and must run alone");
             run_bench = true;
@@ -1345,7 +1394,7 @@ int main(int argc, char** argv) {
                     vram_free / GiB, vram_total / GiB);
 
         if (run_bench && !no_selftest && !parity_only) {
-            const auto won_sched = probe_hardware_roofline(loader, pool, moe_sched);
+            const auto won_sched = probe_hardware_roofline(loader, pool, moe_sched, compare_moe);
             qwen4::MoEDispatcher::set_default_sched_mode(won_sched);
         } else if (moe_sched != qwen4::MoESchedMode::Auto) {
             qwen4::MoEDispatcher::set_default_sched_mode(moe_sched);
@@ -1688,10 +1737,15 @@ int main(int argc, char** argv) {
                         std::array<BenchRun, 2> results;
                         for (unsigned pass = 0; pass < 2; ++pass) {
                             const bool enabled = (index + pass) % 2 != 0;
-                            model.set_adaptive_cache(enabled || compare_phases, compare_phases && !enabled);
-                            if ((enabled || compare_phases) && !model.adaptive_cache_active())
+                            if (compare_moe)
+                                qwen4::MoEDispatcher::set_default_sched_mode(enabled ?
+                                    qwen4::MoESchedMode::RowTiled : qwen4::MoESchedMode::Phase5Row);
+                            const bool adaptive = enabled || compare_phases || compare_moe;
+                            model.set_adaptive_cache(adaptive, compare_phases && !enabled);
+                            if (adaptive && !model.adaptive_cache_active())
                                 throw std::runtime_error("cache comparison requires a populated HotCache");
                             std::printf("[Cache] prompt=%u input=%zu mode=%s\n", index + 1, length,
+                                        compare_moe ? (enabled ? "phase6" : "phase5") :
                                         compare_phases ? (enabled ? "phase5" : "phase4") : (enabled ? "adaptive" : "static"));
                             auto& result = results[enabled];
                             result = measure("greedy", prompt, greedy, bench_k, kBenchToks);
@@ -1702,10 +1756,15 @@ int main(int argc, char** argv) {
                             if (free < 880) throw std::runtime_error("serial check below WDDM margin");
                             std::printf("  [Control] min_free=%zuMiB accept=%.1f%% cpu=%.2fms/round K=%.2f emitted=%.2f suffix=%.1f%%\n",
                                         free, result.accept_rate, result.avg_cpu_moe_ms, result.avg_draft_k, result.avg_emitted, result.suffix_pct);
+                            if (compare_moe)
+                                std::printf("  [CPU] pass1=%.2f pass2=%.2f ms/round worker0 stage_wait=%.2fms/round\n",
+                                            result.avg_cpu_p1_ms, result.avg_cpu_p2_ms, result.avg_stage_ms);
                             ok &= compare_tokens("verifier vs spec", serial.tokens, result.tokens);
                             std::fflush(stdout);
                         }
-                        compare_tokens(compare_phases ? "phase4 vs phase5" : "static vs adaptive", results[0].tokens, results[1].tokens);
+                        if (compare_moe)
+                            ok &= compare_tokens("phase5 vs phase6", results[0].tokens, results[1].tokens);
+                        else compare_tokens(compare_phases ? "phase4 vs phase5" : "static vs adaptive", results[0].tokens, results[1].tokens);
                         ++index;
                     }
                     if (!index || input.bad()) throw std::runtime_error("empty or unreadable cache prompt file");
